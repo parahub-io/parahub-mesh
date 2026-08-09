@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Parahub Mesh</title>
+<style>
+:root {
+  --bg: #fafafa; --card: #ffffff; --border: #e4e4e7;
+  --text: #18181b; --muted: #71717a;
+  --primary: #FFE216; --indigo: #4E4EC8; --amber: #D97706;
+  --ok: #059669; --warn: #D97706; --err: #DC2626;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181b; --card: #27272a; --border: #3f3f46;
+    --text: #f4f4f5; --muted: #a1a1aa; --indigo: #6E6ECE;
+  }
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 15px; line-height: 1.5;
+  max-width: 480px; margin: 0 auto; padding: 16px;
+}
+header { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+.mark { width: 14px; height: 26px; background: var(--primary); border-radius: 3px; }
+header h1 { font-size: 18px; font-weight: 700; }
+header .sub { font-size: 12px; color: var(--muted); }
+.card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 14px; margin-bottom: 12px;
+}
+.card h2 {
+  font-size: 12px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .04em; color: var(--muted); margin-bottom: 8px;
+}
+#banner { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+#banner .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+#banner .expl { font-size: 12.5px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+.row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.row .k { color: var(--muted); }
+.cta {
+  display: block; text-align: center; background: var(--primary); color: #18181b;
+  font-weight: 700; text-decoration: none; border-radius: 10px;
+  padding: 10px 14px; margin-top: 10px;
+}
+.rates { display: flex; gap: 18px; margin-bottom: 6px; }
+.rates b { font-size: 17px; }
+.rates .lbl { font-size: 12px; color: var(--muted); }
+.dn { color: var(--indigo); } .up { color: var(--amber); }
+svg.spark { width: 100%; height: 60px; display: block; }
+ul.nb { list-style: none; }
+ul.nb li {
+  display: flex; justify-content: space-between; gap: 8px;
+  padding: 5px 0; border-top: 1px solid var(--border); font-size: 13.5px;
+}
+ul.nb li:first-child { border-top: 0; }
+ul.nb .m { font-family: ui-monospace, monospace; }
+footer { text-align: center; font-size: 13px; color: var(--muted); padding: 8px 0 20px; }
+footer a { color: var(--indigo); text-decoration: none; display: inline-block; margin: 2px 8px; }
+.hide { display: none; }
+#err { color: var(--err); font-size: 13px; text-align: center; padding: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="mark"></div>
+  <div>
+    <h1 id="node">Parahub Mesh</h1>
+    <div class="sub" id="nodesub"></div>
+  </div>
+</header>
+
+<div class="card" id="bannercard">
+  <div id="banner"><span class="dot" style="background:var(--muted)"></span><span id="bannertext">…</span></div>
+  <div class="expl" id="bannerexpl"></div>
+</div>
+
+<div class="card hide" id="youcard">
+  <h2 id="youtitle"></h2>
+  <div class="row"><span class="k" id="youtierk"></span><b id="youtier"></b></div>
+  <div class="row hide" id="yousigrow"><span class="k" id="yousigk"></span><b id="yousig"></b></div>
+  <a class="cta hide" id="cta" href="https://parahub.io/free"></a>
+</div>
+
+<div class="card hide" id="trafficcard">
+  <h2 id="traffictitle"></h2>
+  <div class="rates">
+    <div><b class="dn" id="ratedn">—</b> <span class="lbl">↓</span></div>
+    <div><b class="up" id="rateup">—</b> <span class="lbl">↑</span></div>
+  </div>
+  <svg class="spark" id="spark" viewBox="0 0 300 60" preserveAspectRatio="none"></svg>
+</div>
+
+<div class="card hide" id="meshcard">
+  <h2 id="meshtitle"></h2>
+  <div class="row"><span class="k" id="islandk"></span><b id="island"></b></div>
+  <div class="row"><span class="k" id="guestsk"></span><b id="guests"></b></div>
+  <ul class="nb" id="nb"></ul>
+</div>
+
+<div class="card hide" id="nodecard">
+  <h2 id="nodetitle"></h2>
+  <div class="row"><span class="k" id="verk"></span><span id="ver"></span></div>
+  <div class="row"><span class="k" id="upk"></span><span id="uptime"></span></div>
+  <div class="row"><span class="k" id="memk"></span><span id="mem"></span></div>
+</div>
+
+<div id="err" class="hide"></div>
+
+<footer>
+  <a href="https://parahub.io/free" id="lfree"></a>
+  <a href="https://parahub.io/mesh" id="lmesh"></a>
+  <a href="https://parahub.io/map" id="lmap"></a>
+</footer>
+
+<script>
+'use strict';
+var PT = navigator.language && navigator.language.toLowerCase().indexOf('pt') === 0;
+var T = PT ? {
+  status_server: 'Online — tráfego protegido por VPN',
+  status_fallback: 'Online — através de um nó vizinho',
+  status_isolated: 'Sem ligação à internet neste momento',
+  status_unknown: 'Estado da ligação desconhecido',
+  expl_isolated: 'Este nó está temporariamente isolado da rede. A ligação volta sozinha assim que houver saída disponível.',
+  expl_server: '',
+  you_title: 'A tua ligação', tier_k: 'Velocidade', sig_k: 'Sinal',
+  tier_free: 'kbps (grátis)', tier_paid: 'Velocidade total ativa',
+  cta: 'Obter velocidade total →',
+  traffic_title: 'Tráfego do nó (agora)',
+  mesh_title: 'Rede mesh', island_k: 'Nós nesta ilha', guests_k: 'Convidados ligados',
+  guests_fmt: function (l, i) { return i == null ? l + '' : l + ' neste nó · ' + i + ' na ilha'; },
+  node_title: 'Este nó', ver_k: 'Firmware', up_k: 'Ativo há', mem_k: 'Memória livre',
+  lfree: 'Como funciona · privacidade', lmesh: 'Participar na rede', lmap: 'Mapa',
+  err: 'Sem resposta do nó — a tentar de novo…',
+  d: 'd', h: 'h', min: 'min'
+} : {
+  status_server: 'Online — traffic protected by VPN',
+  status_fallback: 'Online — via a neighbor node',
+  status_isolated: 'No internet connection right now',
+  status_unknown: 'Connection state unknown',
+  expl_isolated: 'This node is temporarily isolated from the network. It reconnects on its own once an exit is available.',
+  expl_server: '',
+  you_title: 'Your connection', tier_k: 'Speed', sig_k: 'Signal',
+  tier_free: 'kbps (free)', tier_paid: 'Full speed active',
+  cta: 'Get full speed →',
+  traffic_title: 'Node traffic (live)',
+  mesh_title: 'Mesh network', island_k: 'Nodes on this island', guests_k: 'Guests connected',
+  guests_fmt: function (l, i) { return i == null ? l + '' : l + ' on this node · ' + i + ' on the island'; },
+  node_title: 'This node', ver_k: 'Firmware', up_k: 'Up for', mem_k: 'Free memory',
+  lfree: 'How it works · privacy', lmesh: 'Join the network', lmap: 'Map',
+  err: 'No answer from the node — retrying…',
+  d: 'd', h: 'h', min: 'min'
+};
+
+function $(id) { return document.getElementById(id); }
+['youtitle:you_title', 'youtierk:tier_k', 'yousigk:sig_k', 'traffictitle:traffic_title',
+ 'meshtitle:mesh_title', 'islandk:island_k', 'guestsk:guests_k', 'nodetitle:node_title',
+ 'verk:ver_k', 'upk:up_k', 'memk:mem_k', 'lfree:lfree', 'lmesh:lmesh', 'lmap:lmap',
+ 'cta:cta', 'err:err'].forEach(function (p) {
+  var a = p.split(':'); $(a[0]).textContent = T[a[1]];
+});
+
+var prev = null;
+var dn = [], up = [];
+var MAX = 40;
+
+function fmtRate(bps) {
+  if (bps >= 1e6) return (bps / 1e6).toFixed(1) + ' Mbit/s';
+  if (bps >= 1e3) return Math.round(bps / 1e3) + ' kbit/s';
+  return Math.round(bps) + ' bit/s';
+}
+function fmtUptime(s) {
+  var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + T.d + ' ' : '') + (h ? h + T.h + ' ' : '') + m + T.min;
+}
+function drawSpark() {
+  var svg = $('spark');
+  var all = dn.concat(up), max = Math.max.apply(null, all.concat([1]));
+  function line(arr, color) {
+    if (arr.length < 2) return '';
+    var pts = arr.map(function (v, i) {
+      var x = 300 * i / (MAX - 1);
+      var y = 58 - 56 * v / max;
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    return '<polyline fill="none" stroke="' + color + '" stroke-width="1.5" points="' + pts + '"/>';
+  }
+  var indigo = getComputedStyle(document.documentElement).getPropertyValue('--indigo').trim();
+  svg.innerHTML = line(dn, indigo) + line(up, '#D97706');
+}
+
+function apply(d0) {
+  $('node').textContent = d0.node;
+  $('nodesub').textContent = d0.role + ' · ' + d0.version;
+
+  // Deep-link the map centered on this node with its panel open; without
+  // coordinates the static href (plain /map) stays.
+  if (d0.map) {
+    $('lmap').href = 'https://parahub.io/map?device=mesh:' +
+      encodeURIComponent(d0.map.device) +
+      '&lat=' + encodeURIComponent(d0.map.lat) +
+      '&lng=' + encodeURIComponent(d0.map.lon) + '&zoom=17';
+  }
+
+  var map = {
+    server: ['var(--ok)', T.status_server, T.expl_server],
+    mesh_fallback: ['var(--warn)', T.status_fallback, T.expl_server],
+    isolated: ['var(--err)', T.status_isolated, T.expl_isolated],
+    unknown: ['var(--muted)', T.status_unknown, '']
+  };
+  var st = map[d0.gw_state] || map.unknown;
+  // A terminator with a live VPN but no gw-check run yet still means online
+  if (d0.gw_state === 'unknown' && d0.vpn !== 'none') st = map.server;
+  $('banner').querySelector('.dot').style.background = st[0];
+  $('bannertext').textContent = st[1];
+  $('bannerexpl').textContent = st[2];
+
+  if (d0.you) {
+    $('youcard').classList.remove('hide');
+    if (d0.you.tier === 'paid') {
+      $('youtier').textContent = T.tier_paid;
+      $('cta').classList.add('hide');
+    } else {
+      $('youtier').textContent = d0.free_rate_kbps + ' ' + T.tier_free;
+      $('cta').classList.remove('hide');
+    }
+    if (d0.you.signal != null) {
+      $('yousigrow').classList.remove('hide');
+      $('yousig').textContent = d0.you.signal + ' dBm';
+    }
+  }
+
+  var t = d0.traffic, mono = parseFloat(d0.mono);
+  if (prev && mono > prev.mono) {
+    var dt = mono - prev.mono;
+    var r = Math.max(0, (t.uplink_rx - prev.rx) * 8 / dt);
+    var s = Math.max(0, (t.uplink_tx - prev.tx) * 8 / dt);
+    dn.push(r); up.push(s);
+    if (dn.length > MAX) { dn.shift(); up.shift(); }
+    $('ratedn').textContent = fmtRate(r);
+    $('rateup').textContent = fmtRate(s);
+    drawSpark();
+    $('trafficcard').classList.remove('hide');
+  }
+  prev = { mono: mono, rx: t.uplink_rx, tx: t.uplink_tx };
+
+  $('meshcard').classList.remove('hide');
+  $('island').textContent = d0.island_nodes;
+  $('guests').textContent = T.guests_fmt(d0.guests_local,
+    d0.guests_island != null ? d0.guests_island : null);
+  var nb = $('nb');
+  nb.innerHTML = '';
+  (d0.neighbors || []).forEach(function (n) {
+    var li = document.createElement('li');
+    var band = n.channel > 14 ? '5 GHz' : '2.4 GHz';
+    var m = document.createElement('span');
+    m.className = 'm';
+    m.textContent = '·' + n.mac.slice(-5);
+    var s = document.createElement('span');
+    s.textContent = band + ' · ' + n.signal + ' dBm';
+    li.appendChild(m); li.appendChild(s);
+    nb.appendChild(li);
+  });
+
+  $('nodecard').classList.remove('hide');
+  $('ver').textContent = d0.version;
+  $('uptime').textContent = fmtUptime(d0.uptime);
+  $('mem').textContent = Math.round(d0.mem_avail_kb / 1024) + ' / ' + Math.round(d0.mem_total_kb / 1024) + ' MB';
+}
+
+function tick() {
+  fetch('/cgi-bin/status', { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (d0) { $('err').classList.add('hide'); apply(d0); })
+    .catch(function () { $('err').classList.remove('hide'); });
+}
+tick();
+setInterval(tick, 3000);
+</script>
+</body>
+</html>

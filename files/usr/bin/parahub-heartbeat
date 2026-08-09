@@ -85,6 +85,39 @@ MESH_ORIGINATORS=$(batctl o 2>/dev/null | awk '
     { mac = ($1 == "*") ? $2 : $1
       if (mac ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && !seen[mac]++) printf "%s\"%s\"", (n++ ? "," : ""), mac }')
 
+# Originator-table routes (ph50+): every {originator, nexthop, throughput} row
+# from batctl o. A row whose nexthop belongs to the SAME node as the originator
+# is a direct radio link with its BATMAN_V throughput estimate — but only the
+# backend can make that call (it knows the mesh interface MACs of every
+# device), so the node ships the raw rows. Field positions are taken from the
+# line end
+# (nexthop = NF-1, throughput = NF-2) — the parenthesized throughput may split
+# into one or two fields depending on padding.
+MESH_LINKS=$(batctl o 2>/dev/null | awk '
+    { orig = ($1 == "*") ? $2 : $1
+      tp = $(NF-2); gsub(/[()]/, "", tp)
+      nh = $(NF-1)
+      if (orig !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) next
+      if (nh !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) next
+      if (tp !~ /^[0-9]+(\.[0-9]+)?$/) next
+      key = orig nh
+      if (seen[key]++ || n >= 256) next
+      printf "%s{\"o\":\"%s\",\"n\":\"%s\",\"t\":%s}", (n++ ? "," : ""), orig, nh, tp }')
+
+# Every burned-in address this box owns (ph45+), so claim-by-sticker can match
+# whichever one the vendor printed on the label. MAC above is br-private's,
+# i.e. whatever interface the bridge inherited at first boot — on some boards
+# that is a locally-administered address the kernel made up, which appears on
+# no label and makes the router unclaimable. Locally-administered addresses
+# (bit 0x02 of the first octet: second hex digit 2/3/6/7/a/b/e/f) are exactly
+# the derived and random ones, so they are dropped here.
+HW_MACS=$(cat /sys/class/net/*/address 2>/dev/null | awk '
+    { mac = tolower($0)
+      if (mac !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) next
+      if (mac == "00:00:00:00:00:00") next
+      if (substr(mac, 2, 1) ~ /^[2367abef]$/) next
+      if (!seen[mac]++) printf "%s\"%s\"", (n++ ? "," : ""), mac }')
+
 # Guest DHCP leases (ph40+): MAC↔IP pairs on the guest subnet, so the backend
 # can translate bound device MACs into this node's paid_clients IPs. The lease
 # file mixes private and guest pools — filter by the guest /24. Only the
@@ -134,7 +167,7 @@ done
 
 STATS="{\"uplink_dev\":\"${WAN_DEV}\",\"wan_rx\":${WAN_RX},\"wan_tx\":${WAN_TX},\"guest_rx\":${GUEST_RX},\"guest_tx\":${GUEST_TX},\"wifi_clients\":${WIFI_CLIENTS},\"guest_clients\":${GUEST_CLIENTS},\"load_1m\":${LOAD_1M},\"mem_total\":${MEM_TOTAL},\"mem_avail\":${MEM_AVAIL}}"
 
-PAYLOAD="{\"mac\":\"${MAC}\",\"hostname\":\"${HOSTNAME}\",\"yggdrasil_address\":\"${YGG_ADDR}\",\"firmware_version\":\"${FW_VERSION}\",\"hardware_profile\":\"${HW}\",\"uptime\":${UPTIME},\"private_ssid\":\"${SSID}\",\"firmware_role\":\"${ROLE}\",\"mesh_ip\":\"${MESH_IP}\",\"wg_public_key\":\"${WG_PUBKEY}\",\"vpn_mode\":\"${VPN_MODE}\",\"mesh_macs\":[${MESH_MACS}],\"mesh_originators\":[${MESH_ORIGINATORS}],\"guest_leases\":[${GUEST_LEASES}],\"stats\":${STATS}}"
+PAYLOAD="{\"mac\":\"${MAC}\",\"hostname\":\"${HOSTNAME}\",\"yggdrasil_address\":\"${YGG_ADDR}\",\"firmware_version\":\"${FW_VERSION}\",\"hardware_profile\":\"${HW}\",\"uptime\":${UPTIME},\"private_ssid\":\"${SSID}\",\"firmware_role\":\"${ROLE}\",\"mesh_ip\":\"${MESH_IP}\",\"wg_public_key\":\"${WG_PUBKEY}\",\"vpn_mode\":\"${VPN_MODE}\",\"mesh_macs\":[${MESH_MACS}],\"hw_macs\":[${HW_MACS}],\"mesh_originators\":[${MESH_ORIGINATORS}],\"mesh_links\":[${MESH_LINKS}],\"guest_leases\":[${GUEST_LEASES}],\"stats\":${STATS}}"
 
 RESPONSE=""
 
@@ -305,6 +338,25 @@ if [ "$ROLE" != "bee" ] && [ -n "$RESPONSE" ] && [ ! -f /etc/parahub/mullvad_acc
 
     if [ -n "$VPS_ENDPOINT" ] && [ -n "$VPS_PUBKEY" ] && [ -n "$VPS_IP" ]; then
         /usr/bin/parahub-vps-setup "$VPS_ENDPOINT" "$VPS_PUBKEY" "$VPS_IP" "${VPS_KEEPALIVE:-25}"
+    fi
+fi
+
+# Map deep-link identity (ph51, all roles): persist the device ULID and the
+# owner-set coordinates from the reply so the guest status page can link
+# parahub.io/map centered on this node. Coordinates are already public via
+# the map's mesh layer (mesh/public-positions). Written only on change
+# (flash wear); absent coordinates keep the ULID so the status page can
+# still fall back to a plain map link.
+MAP_LINK=/etc/parahub/map_link
+if [ -n "$RESPONSE" ]; then
+    MAP_ID=$(echo "$RESPONSE" | jsonfilter -e '$.device_id' 2>/dev/null)
+    MAP_LAT=$(echo "$RESPONSE" | jsonfilter -e '$.latitude' 2>/dev/null)
+    MAP_LON=$(echo "$RESPONSE" | jsonfilter -e '$.longitude' 2>/dev/null)
+    if [ -n "$MAP_ID" ]; then
+        MAP_NEW="MAP_ID=$MAP_ID
+MAP_LAT=$MAP_LAT
+MAP_LON=$MAP_LON"
+        [ "$MAP_NEW" = "$(cat "$MAP_LINK" 2>/dev/null)" ] || printf '%s\n' "$MAP_NEW" > "$MAP_LINK"
     fi
 fi
 

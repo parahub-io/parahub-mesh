@@ -154,7 +154,7 @@
         <table class="t">
           <tr><th>Looks like</th><th>It is</th></tr>
           <tr><td>10.P1.P2.x</td><td>Private LAN of one node (unique per node, derived from its MAC; router itself = <code>.1</code>).</td></tr>
-          <tr><td>10.G1.G2.x</td><td>Guest network of one node — same idea, separate world.</td></tr>
+          <tr><td>10.G1.G2.x</td><td>Guest network of one node — same idea, separate world; <code>.1</code> serves the node's live status page.</td></tr>
           <tr><td>10.250.250.1</td><td>"Nearest internet gateway" — answered by whichever bumblebee currently has a healthy VPN.</td></tr>
           <tr><td>10.99.0.x</td><td>VPN tunnel between a node and the exit server.</td></tr>
           <tr><td>200:…</td><td>Yggdrasil address of the node itself — management plane, stable across updates.</td></tr>
@@ -181,7 +181,7 @@
       <div class="panel">
         <h3>Free vs private — trust model</h3>
         <ul>
-          <li><b>Free</b> = anonymous &amp; sandboxed: no access to anyone's LAN, and it exits <b>always</b> through the VPN chain — a guest's visible IP is the Mullvad Portugal exit, never the host's. DNS is resolved inside the tunnel too.</li>
+          <li><b>Free</b> = anonymous &amp; sandboxed: no access to anyone's LAN, and it exits <b>always</b> through the VPN chain — a guest's visible IP is the Mullvad Portugal exit, never the host's; DNS resolves inside the tunnel.</li>
           <li><b>Private</b> = trusted: one big LAN across all nodes, exits through the node's own internet connection.</li>
           <li>Paying for Mesh Pass changes <b>speed only</b> — a guest stays sandboxed and VPN-routed.</li>
         </ul>
@@ -198,7 +198,7 @@
       <div class="panel">
         <h3>Mesh Pass — full speed in 4 steps</h3>
         <ol>
-          <li>Join the <b>parahub.io/free</b> WiFi — open it in your browser (the portal loads at full speed even on the free tier).</li>
+          <li>Join the <b>parahub.io/free</b> WiFi and open it in your browser.</li>
           <li>Log in or create an account.</li>
           <li>Pay with Lightning — or earn the pass.</li>
           <li>Tap <b>"Enable full speed on this device"</b> — active instantly, on every island.</li>
@@ -209,11 +209,12 @@
         <h3>If something's wrong</h3>
         <ul>
           <li><b>Power-cycle first — always safe.</b> The node rebuilds its config and re-registers by itself; fixes most unreachable-node cases.</li>
+          <li><b>node.parahub.net</b> on the free or private WiFi — live status from the router itself: exit state, neighbor signal, your speed tier. Works with the internet down.</li>
           <li>Check <b>/iot</b>: online badge (heartbeat every 5 min), firmware version, uplink &amp; client charts per node.</li>
-          <li>Whole island offline ⇒ the gateway node lost its uplink or VPN — check <b>that</b> node's cable first. Parahub loads but nothing else ⇒ <b>every</b> VPN down (local mode).</li>
+          <li>Whole island offline ⇒ the gateway lost uplink/VPN — check <b>that</b> node's cable. Parahub-only internet ⇒ <b>every</b> VPN down (local mode).</li>
           <li>A just-rebooted node without its own uplink can look dead ~20 min — give it time.</li>
-          <li><b>Unexpected reboot ≠ fault</b> — the node self-heals a dead management link.</li>
-          <li>Settings changed <b>outside /iot</b> quietly revert on the nightly update — by design. Persistent changes go through /iot.</li>
+          <li><b>Unexpected reboot ≠ fault</b> — self-healing a dead management link.</li>
+          <li>Settings changed <b>outside /iot</b> revert on the nightly update — persistent changes go through /iot.</li>
           <li>Anything deeper — hand it to the AI operator.</li>
         </ul>
       </div>

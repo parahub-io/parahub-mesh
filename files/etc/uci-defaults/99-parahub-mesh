@@ -165,14 +165,16 @@ if [ "$PORT_MAP" = "dsa" ]; then
     LAN_PORTS="lan1 lan2 lan3 lan4"
     WAN_DEV="wan"
 else
-    # Parse port map: "eth0:wan eth1:lan" → extract LAN and WAN
+    # Parse port map: one WAN device, accumulated LAN list. Handles both
+    # dual-gmac maps ("eth0:wan eth1:lan") and explicit DSA maps
+    # ("eth1:wan lan1:lan lan2:lan ... lan5:lan").
     LAN_PORTS=""
     WAN_DEV=""
     for mapping in $PORT_MAP; do
         port="${mapping%%:*}"
         role="${mapping##*:}"
         if [ "$role" = "lan" ]; then
-            LAN_PORTS="$port"
+            LAN_PORTS="${LAN_PORTS:+$LAN_PORTS }$port"
         elif [ "$role" = "wan" ]; then
             WAN_DEV="$port"
         fi
@@ -636,6 +638,20 @@ set firewall.@rule[-1].src='wan'
 set firewall.@rule[-1].proto='icmp'
 set firewall.@rule[-1].icmp_type='echo-request'
 set firewall.@rule[-1].target='ACCEPT'
+
+# --- Redirect: status anycast http://10.255.255.1/ → status uhttpd :8080.
+#     LAN clients resolve node.parahub.net to the lo-held anycast (bees have
+#     no guest IP); without this they would land on LuCI (:80). ---
+add firewall redirect
+set firewall.@redirect[-1].name='Status anycast HTTP lan'
+set firewall.@redirect[-1].src='lan'
+set firewall.@redirect[-1].src_dip='10.255.255.1'
+set firewall.@redirect[-1].src_dport='80'
+set firewall.@redirect[-1].proto='tcp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest='lan'
+set firewall.@redirect[-1].dest_port='8080'
+set firewall.@redirect[-1].family='ipv4'
 FW_EOF
 
 else
@@ -712,13 +728,23 @@ set firewall.@rule[-1].dest='lan'
 set firewall.@rule[-1].proto='all'
 set firewall.@rule[-1].target='REJECT'
 
-# --- Rule: allow guest DHCPv6/RA (IPv6 address assignment) ---
+# --- Rule: guest ICMPv6 to the node — RS (SLAAC) plus NDP and error types.
+#     neighbour-solicitation/advertisement are load-bearing: the guest zone
+#     input policy is REJECT, and without them clients can never resolve the
+#     gateway's link-local (IPv4 is unaffected only because ARP is not IP),
+#     so the whole AAAA-only NAT66→Yggdrasil path is unreachable. ---
 add firewall rule
-set firewall.@rule[-1].name='Guest RA'
+set firewall.@rule[-1].name='Guest ICMPv6'
 set firewall.@rule[-1].src='guest'
 set firewall.@rule[-1].proto='icmp'
 set firewall.@rule[-1].family='ipv6'
-set firewall.@rule[-1].icmp_type='router-solicitation'
+add_list firewall.@rule[-1].icmp_type='router-solicitation'
+add_list firewall.@rule[-1].icmp_type='neighbour-solicitation'
+add_list firewall.@rule[-1].icmp_type='neighbour-advertisement'
+add_list firewall.@rule[-1].icmp_type='destination-unreachable'
+add_list firewall.@rule[-1].icmp_type='packet-too-big'
+add_list firewall.@rule[-1].icmp_type='time-exceeded'
+add_list firewall.@rule[-1].icmp_type='bad-header'
 set firewall.@rule[-1].target='ACCEPT'
 
 # --- Rule: block guest IPv6 to WAN (only Yggdrasil allowed via forwarding) ---
@@ -740,6 +766,82 @@ set firewall.@redirect[-1].target='DNAT'
 set firewall.@redirect[-1].dest='lan'
 set firewall.@redirect[-1].dest_port='53'
 set firewall.@redirect[-1].family='ipv4'
+
+# --- Rule: guest access to the status page (uhttpd second instance) ---
+add firewall rule
+set firewall.@rule[-1].name='Guest status page'
+set firewall.@rule[-1].src='guest'
+set firewall.@rule[-1].proto='tcp'
+set firewall.@rule[-1].dest_port='8080'
+set firewall.@rule[-1].target='ACCEPT'
+set firewall.@rule[-1].family='ipv4'
+
+# --- Redirect: plain http://GUEST_IP/ to the status page. Scoped to the
+#     guest gateway IP itself (src_dip) — general guest HTTP is never
+#     intercepted, this is not a captive portal. LuCI on :80 stays
+#     unreachable from the guest zone (input REJECT covers it). ---
+add firewall redirect
+set firewall.@redirect[-1].name='Guest status HTTP'
+set firewall.@redirect[-1].src='guest'
+set firewall.@redirect[-1].src_dip='${GUEST_IP}'
+set firewall.@redirect[-1].src_dport='80'
+set firewall.@redirect[-1].proto='tcp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest='lan'
+set firewall.@redirect[-1].dest_port='8080'
+set firewall.@redirect[-1].family='ipv4'
+
+# --- Redirects: status anycast http://10.255.255.1/ → status uhttpd :8080,
+#     from both zones. DoH / VPN-DNS clients resolve node.parahub.net via
+#     public DNS to this lo-held /32 and route it via their default gateway,
+#     so it lands on the elected terminator (guests) or the client's own
+#     node (LAN). ---
+add firewall redirect
+set firewall.@redirect[-1].name='Status anycast HTTP guest'
+set firewall.@redirect[-1].src='guest'
+set firewall.@redirect[-1].src_dip='10.255.255.1'
+set firewall.@redirect[-1].src_dport='80'
+set firewall.@redirect[-1].proto='tcp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest='lan'
+set firewall.@redirect[-1].dest_port='8080'
+set firewall.@redirect[-1].family='ipv4'
+
+add firewall redirect
+set firewall.@redirect[-1].name='Status anycast HTTP lan'
+set firewall.@redirect[-1].src='lan'
+set firewall.@redirect[-1].src_dip='10.255.255.1'
+set firewall.@redirect[-1].src_dport='80'
+set firewall.@redirect[-1].proto='tcp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest='lan'
+set firewall.@redirect[-1].dest_port='8080'
+set firewall.@redirect[-1].family='ipv4'
+
+# --- Redirect: LAN clients get the split-horizon local answer (GUEST_IP)
+#     for node.parahub.net from this node's dnsmasq — send their :80 to the
+#     status page too, else they would land on LuCI. ---
+add firewall redirect
+set firewall.@redirect[-1].name='Status guest-IP HTTP lan'
+set firewall.@redirect[-1].src='lan'
+set firewall.@redirect[-1].src_dip='${GUEST_IP}'
+set firewall.@redirect[-1].src_dport='80'
+set firewall.@redirect[-1].proto='tcp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest='lan'
+set firewall.@redirect[-1].dest_port='8080'
+set firewall.@redirect[-1].family='ipv4'
+
+# --- Rule: answer guest ping to the router. The zone input REJECT turns
+#     echo-request into 'port unreachable', which reads as a broken network
+#     to anyone diagnosing the free WiFi; answering it is harmless (fw4
+#     emits both icmp and icmpv6 variants). ---
+add firewall rule
+set firewall.@rule[-1].name='Guest ping'
+set firewall.@rule[-1].src='guest'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].icmp_type='echo-request'
+set firewall.@rule[-1].target='ACCEPT'
 
 
 # --- Standard WAN input rules ---
@@ -950,10 +1052,37 @@ if [ "$ROLE" != "bee" ]; then
     /etc/init.d/https-dns-proxy start 2>/dev/null || true
 fi
 
-# Route parahub.io to Yggdrasil IPv6 (all roles: mesh traffic stays in-network)
+# Route the parahub.io apex to Yggdrasil (all roles: platform traffic stays
+# in-network — ygg-listener device identification, portal zero-rating,
+# no-internet operation). dnsmasq >=2.86 answers only the configured family
+# locally and FORWARDS the other one, so the previous bare
+# address=/parahub.io/<v6> leaked the public A record upstream and dual-stack
+# clients preferred IPv4 (RFC 6724 label rules), landing on the shaped VPN
+# path with no ygg headers — /free showed off-mesh and device bind could
+# never work (ph48 fix). The triple below: host-record pins the apex AAAA,
+# local= makes parahub.io authoritative (A -> NODATA, never forwarded),
+# server=/*.parahub.io/# punches subdomains (git/video/wx/...) back to the
+# standard upstreams — the ygg listener serves only the apex vhost, so
+# subdomains must keep resolving publicly.
+# Strip any previous copy first: this script re-runs on every OTA and
+# dnsmasq.conf is a preserved conffile, so a bare append accumulates
+# duplicate lines release after release. Every appended comment line starts
+# with '# parahub.io' to stay strippable by one pattern.
+if [ -f /etc/dnsmasq.conf ]; then
+    grep -v -e '^address=/parahub\.io/' -e '^host-record=parahub\.io,' \
+        -e '^local=/parahub\.io/' -e '^server=/\*\.parahub\.io/' \
+        -e '^# parahub\.io' \
+        /etc/dnsmasq.conf > /tmp/dnsmasq.conf.new || true
+    mv /tmp/dnsmasq.conf.new /etc/dnsmasq.conf
+fi
 cat >> /etc/dnsmasq.conf <<'DNSMASQ_EOF'
-# parahub.io → Yggdrasil (mesh-internal, no internet needed)
-address=/parahub.io/<YGG_ADDR_MAIN>
+# parahub.io apex -> Yggdrasil AAAA-only (mesh-internal): host-record + local=
+# parahub.io is never forwarded (dnsmasq >=2.86 forwards the missing family, so
+# parahub.io A leaked upstream and dual-stack clients preferred public IPv4);
+# parahub.io subdomains (git/video/wx/...) punch back to standard upstreams.
+host-record=parahub.io,<YGG_ADDR_MAIN>
+local=/parahub.io/
+server=/*.parahub.io/#
 DNSMASQ_EOF
 
 # ============================================================================
@@ -1125,7 +1254,76 @@ GUEST6_EOF
 fi
 
 # ============================================================================
-# 13. HEARTBEAT (phone-home to Parahub cloud)
+# 13. STATUS PAGE (uhttpd second instance on :8080, docroot /www-status)
+#     Public read-only node status at http://node.parahub.net/ — guests land
+#     on the elected terminator's page, LAN clients on their own node's
+#     (:80 redirects in the firewall sections above). The main uhttpd
+#     (LuCI, :80) is untouched — the guest zone's input REJECT keeps it
+#     unreachable from guests as before.
+# ============================================================================
+
+uci -q delete uhttpd.status
+uci set uhttpd.status=uhttpd
+uci add_list uhttpd.status.listen_http='0.0.0.0:8080'
+uci add_list uhttpd.status.listen_http='[::]:8080'
+uci set uhttpd.status.home='/www-status'
+uci set uhttpd.status.cgi_prefix='/cgi-bin'
+uci set uhttpd.status.script_timeout='15'
+uci set uhttpd.status.network_timeout='20'
+uci set uhttpd.status.http_keepalive='10'
+uci set uhttpd.status.max_requests='2'
+uci set uhttpd.status.max_connections='16'
+uci commit uhttpd
+chmod +x /www-status/cgi-bin/status
+
+# Status anycast: 10.255.255.1/32 on loopback, every node, both roles.
+# Routing does the anycast — a guest's default route lands on the elected
+# terminator, a LAN client's on its own node. Nothing sits on the shared
+# guest VLAN, so no duplicate-address hazard (a br-guest address would
+# collide between same-island bumblebees). The /32 is outside every
+# OUI-derived 10.x.y.0/24 in the fleet (no assigned OUI has ff:ff as
+# octets 2-3).
+uci -q delete network.status_anycast
+uci set network.status_anycast=interface
+uci set network.status_anycast.device='lo'
+uci set network.status_anycast.proto='static'
+uci set network.status_anycast.ipaddr='10.255.255.1'
+uci set network.status_anycast.netmask='255.255.255.255'
+uci commit network
+
+# Friendly URL http://node.parahub.net/ — deliberately NOT under parahub.io:
+# the platform serves HSTS `includeSubDomains; preload`, so every browser
+# that has ever visited it force-upgrades any *.parahub.io to https, and the
+# guest zone rejects :443 — the name could never open (ph46 shipped that
+# way, dead on arrival). parahub.net must never serve includeSubDomains
+# HSTS nor enter the preload list.
+#
+# Split-horizon, correct for every client class:
+#   - local dnsmasq A = GUEST_IP (bumblebee) — the connected-subnet address
+#     survives client-side VPNs that only exempt the local LAN; bees answer
+#     with the anycast (they have no guest IP, lo serves their own page)
+#   - public DNS A = 10.255.255.1 (Namecheap) — reaches DoH / VPN-DNS
+#     clients that never ask our dnsmasq
+# server=/node.parahub.net/ marks the domain local-only: AAAA gets an
+# authoritative NODATA (verified on 25.12.5) instead of leaking upstream —
+# deterministic offline, and dual-stack clients settle on the A record.
+# del_list first = idempotent across OTA; the node.parahub.io deletions
+# clean up ph46 leftovers.
+if [ "$ROLE" != "bee" ]; then
+    NODE_NAME_IP="${GUEST_IP}"
+else
+    NODE_NAME_IP="10.255.255.1"
+fi
+uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.io/${GUEST_IP}"
+uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.io/::"
+uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.net/${NODE_NAME_IP}"
+uci add_list dhcp.@dnsmasq[0].address="/node.parahub.net/${NODE_NAME_IP}"
+uci -q del_list dhcp.@dnsmasq[0].server="/node.parahub.net/"
+uci add_list dhcp.@dnsmasq[0].server="/node.parahub.net/"
+uci commit dhcp
+
+# ============================================================================
+# 14. HEARTBEAT (phone-home to Parahub cloud)
 # ============================================================================
 
 chmod +x /usr/bin/parahub-heartbeat
@@ -1144,7 +1342,7 @@ CRON_EOF
 /etc/init.d/cron enable
 
 # ============================================================================
-# 14. FINAL
+# 15. FINAL
 # ============================================================================
 
 # Log completion

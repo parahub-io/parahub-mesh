@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 OPENWRT_VERSION="${OPENWRT_VERSION:-25.12.5}"
-PARAHUB_BUILD="${PARAHUB_BUILD:-44}"
+PARAHUB_BUILD="${PARAHUB_BUILD:-51}"
 FIRMWARE_VERSION="${OPENWRT_VERSION}-ph${PARAHUB_BUILD}"
 
 # Where built images + manifest land. Override (OUTPUT_DIR=/path ./build.sh ...)
@@ -43,7 +43,9 @@ device_config() {
             OPENWRT_TARGET="mediatek/filogic"
             PROFILE="glinet_gl-mt6000"
             FIRMWARE_ROLE="bumblebee"
-            PORT_MAP="eth0:wan eth1:lan"
+            # Flint 2 is DSA: eth1 = 2.5G WAN, lan1-lan5 behind the MT7531
+            # switch; eth0 is the DSA conduit and never carries user traffic.
+            PORT_MAP="eth1:wan lan1:lan lan2:lan lan3:lan lan4:lan lan5:lan"
             ;;
         ax53u)
             OPENWRT_TARGET="ramips/mt7621"

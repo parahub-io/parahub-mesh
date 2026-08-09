@@ -1,0 +1,176 @@
+#!/bin/sh
+# CGI backend for the public node status page (/www-status).
+# Reachable from the guest network: emit only aggregate, non-identifying
+# data — never keys, never private-LAN clients, never per-guest listings.
+
+. /usr/share/libubox/jshn.sh
+
+printf 'Content-Type: application/json\r\n'
+printf 'Cache-Control: no-store\r\n\r\n'
+
+ROLE=$(cat /etc/parahub/role 2>/dev/null)
+VERSION=$(cat /etc/parahub/version 2>/dev/null)
+NODE=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+
+GUEST_NET=$(sed -n 's#^GUEST_SUBNET=##p' /etc/parahub/keys 2>/dev/null)
+GUEST_NET="${GUEST_NET%/24}"
+GUEST_PREFIX="${GUEST_NET%0}"
+
+FREE_RATE=$(cat /etc/parahub/guest_rate_kbps 2>/dev/null)
+FREE_RATE="${FREE_RATE:-512}"
+
+# Gateway / VPN state (bumblebee; bees have neither gw-check nor WireGuard)
+GW_STATE=$(cat /tmp/mesh_gw_state 2>/dev/null)
+TERMINATOR=0
+[ "$ROLE" = "bumblebee" ] && [ "$(uci -q get dhcp.guest.ignore)" != "1" ] && TERMINATOR=1
+VPN=none
+HS_BEST=$(wg show all latest-handshakes 2>/dev/null | awk 'BEGIN{b=0}{if($3>b)b=$3}END{print b}')
+if [ -n "$HS_BEST" ] && [ "$HS_BEST" -gt 0 ] 2>/dev/null; then
+    HS_AGE=$(( $(date +%s) - HS_BEST ))
+    if [ "$HS_AGE" -ge 0 ] && [ "$HS_AGE" -lt 300 ]; then
+        if [ -f /etc/parahub/mullvad_account ]; then VPN=mullvad; else VPN=vps; fi
+    fi
+fi
+
+# Requester: guest-subnet membership, speed tier, MAC (own-signal lookup only)
+YOU_IP=""
+case "$REMOTE_ADDR" in
+    ''|*[!0-9.]*) ;;
+    *) YOU_IP="$REMOTE_ADDR" ;;
+esac
+YOU_GUEST=0
+YOU_TIER=""
+YOU_MAC=""
+YOU_SIG=""
+if [ -n "$YOU_IP" ] && [ -n "$GUEST_PREFIX" ] && [ "${YOU_IP#$GUEST_PREFIX}" != "$YOU_IP" ]; then
+    YOU_GUEST=1
+    if nft get element inet parahub paid_clients "{ $YOU_IP }" >/dev/null 2>&1; then
+        YOU_TIER=paid
+    else
+        YOU_TIER=free
+    fi
+    YOU_MAC=$(awk -v ip="$YOU_IP" '$3 == ip { print toupper($2); exit }' /tmp/dhcp.leases 2>/dev/null)
+fi
+
+# Wireless: mesh neighbors (signal per peer) + local guest client count.
+# Uses the rpcd iwinfo ubus object (present on both roles via luci) instead
+# of the iwinfo CLI, which bees do not ship.
+MESH_SSID="parahub.io/mesh"
+FREE_SSID="parahub.io/free"
+NEIGHBORS=""
+GUESTS_LOCAL=0
+for dev in $(ubus call iwinfo devices 2>/dev/null | jsonfilter -e '@.devices[*]'); do
+    INFO=$(ubus call iwinfo info "{\"device\":\"$dev\"}" 2>/dev/null)
+    SSID=$(echo "$INFO" | jsonfilter -e '@.ssid')
+    CHAN=$(echo "$INFO" | jsonfilter -e '@.channel')
+    case "$SSID" in
+        "$MESH_SSID")
+            AL=$(ubus call iwinfo assoclist "{\"device\":\"$dev\"}" 2>/dev/null)
+            i=0
+            while MAC=$(echo "$AL" | jsonfilter -e "@.results[$i].mac") && [ -n "$MAC" ]; do
+                SIG=$(echo "$AL" | jsonfilter -e "@.results[$i].signal")
+                NEIGHBORS="${NEIGHBORS}${MAC} ${SIG:-0} ${CHAN:-0}
+"
+                i=$((i + 1))
+            done
+            ;;
+        "$FREE_SSID")
+            MODE=$(echo "$INFO" | jsonfilter -e '@.mode')
+            [ "$MODE" = "Master" ] || continue
+            AL=$(ubus call iwinfo assoclist "{\"device\":\"$dev\"}" 2>/dev/null)
+            i=0
+            while MAC=$(echo "$AL" | jsonfilter -e "@.results[$i].mac") && [ -n "$MAC" ]; do
+                GUESTS_LOCAL=$((GUESTS_LOCAL + 1))
+                if [ -n "$YOU_MAC" ] && [ "$MAC" = "$YOU_MAC" ]; then
+                    YOU_SIG=$(echo "$AL" | jsonfilter -e "@.results[$i].signal")
+                fi
+                i=$((i + 1))
+            done
+            ;;
+    esac
+done
+
+# Island: batman originator count (+ this node). Island-wide guest count =
+# guest-subnet DHCP leases — only the elected terminator serves them, so the
+# field is emitted only there.
+ORIGINATORS=$(batctl o -H 2>/dev/null | grep -c '^ \* ')
+GUESTS_ISLAND=""
+if [ "$TERMINATOR" = "1" ]; then
+    GUESTS_ISLAND=$(awk -v p="$GUEST_PREFIX" 'index($3, p) == 1 { n++ } END { print n + 0 }' /tmp/dhcp.leases 2>/dev/null)
+fi
+
+UPLINK=$(ip -4 route 2>/dev/null | awk '/^default/ { print $5; exit }')
+rd() { cat "/sys/class/net/$1/statistics/$2" 2>/dev/null || echo 0; }
+
+# Map deep link (ph51): device ULID + owner-set coordinates, persisted from
+# the heartbeat reply. Both are public already (map mesh layer) — emitting
+# them here identifies the node, not any client. Sanitized before JSON.
+MAP_ID=$(sed -n 's#^MAP_ID=##p' /etc/parahub/map_link 2>/dev/null)
+MAP_LAT=$(sed -n 's#^MAP_LAT=##p' /etc/parahub/map_link 2>/dev/null)
+MAP_LON=$(sed -n 's#^MAP_LON=##p' /etc/parahub/map_link 2>/dev/null)
+case "$MAP_ID" in ''|*[!A-Z0-9]*) MAP_ID="" ;; esac
+case "$MAP_LAT" in ''|*[!0-9.-]*) MAP_LAT="" ;; esac
+case "$MAP_LON" in ''|*[!0-9.-]*) MAP_LON="" ;; esac
+
+json_init
+json_add_string node "${NODE:-unknown}"
+json_add_string role "${ROLE:-unknown}"
+json_add_string version "${VERSION:-unknown}"
+json_add_int uptime "$(cut -d. -f1 /proc/uptime)"
+json_add_string load "$(cut -d' ' -f1 /proc/loadavg)"
+json_add_int mem_total_kb "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+json_add_int mem_avail_kb "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
+json_add_string gw_state "${GW_STATE:-unknown}"
+json_add_boolean terminator "$TERMINATOR"
+json_add_string vpn "$VPN"
+json_add_int free_rate_kbps "$FREE_RATE"
+json_add_string mono "$(cut -d' ' -f1 /proc/uptime)"
+
+json_add_object traffic
+json_add_string uplink_dev "${UPLINK:-none}"
+json_add_int uplink_rx "$(rd "${UPLINK:-none}" rx_bytes)"
+json_add_int uplink_tx "$(rd "${UPLINK:-none}" tx_bytes)"
+json_add_int guest_rx "$(rd br-guest rx_bytes)"
+json_add_int guest_tx "$(rd br-guest tx_bytes)"
+json_close_object
+
+if [ -n "$MAP_ID" ] && [ -n "$MAP_LAT" ] && [ -n "$MAP_LON" ]; then
+    json_add_object map
+    json_add_string device "$MAP_ID"
+    json_add_string lat "$MAP_LAT"
+    json_add_string lon "$MAP_LON"
+    json_close_object
+fi
+
+json_add_int island_nodes $((ORIGINATORS + 1))
+json_add_int guests_local "$GUESTS_LOCAL"
+[ -n "$GUESTS_ISLAND" ] && json_add_int guests_island "$GUESTS_ISLAND"
+
+json_add_array neighbors
+OLDIFS=$IFS
+IFS='
+'
+for entry in $NEIGHBORS; do
+    IFS=' '
+    # shellcheck disable=SC2086
+    set -- $entry
+    json_add_object ""
+    json_add_string mac "$1"
+    json_add_int signal "${2:-0}"
+    json_add_int channel "${3:-0}"
+    json_close_object
+    IFS='
+'
+done
+IFS=$OLDIFS
+json_close_array
+
+if [ "$YOU_GUEST" = "1" ]; then
+    json_add_object you
+    json_add_string ip "$YOU_IP"
+    json_add_string tier "$YOU_TIER"
+    [ -n "$YOU_SIG" ] && json_add_int signal "$YOU_SIG"
+    json_close_object
+fi
+
+json_dump
