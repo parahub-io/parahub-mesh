@@ -29,6 +29,7 @@ Two node roles:
 - **Public WiFi** (`parahub.io/free`, 2.4GHz) — open network, client-isolated (guest-isolated on Bumblebees)
 - **Mesh backhaul** (802.11s on both bands) — SAE-encrypted, batman-adv BATMAN_V routing
 - **Yggdrasil overlay** — IPv6 management plane, OTA updates, Parahub services at full speed
+- **Status page** (`http://node.parahub.net`) — read-only live node status for guests and LAN clients (see below)
 
 ### Guest internet path (Bumblebee)
 
@@ -117,7 +118,7 @@ The `99-parahub-mesh` uci-defaults script runs once on first boot and configures
 2. **Network** — batman-adv mesh, private bridge, guest isolation (Bumblebee), WireGuard stub
 3. **WiFi** — dual-band mesh backhaul, private AP (802.11r roaming), public AP
 4. **Firewall** — zone-based (lan/guest/wan/vps_gateway/yggdrasil), guest kill-switch
-5. **Services** — heartbeat (5min), gateway health check (2min), OTA updates (nightly)
+5. **Services** — heartbeat (5min), gateway health check (2min), OTA updates (nightly), status page (second uhttpd on `:8080`)
 6. **Yggdrasil** — generates node keys, connects to VPS peers (Bumblebee) or multicast (Bee)
 
 ### OTA updates
@@ -126,11 +127,18 @@ Nodes check `manifest.json` nightly, compare SHA256, and auto-sysupgrade. Node i
 
 ### Heartbeat
 
-Every 5 minutes, nodes phone home to the Parahub API with status (uptime, clients, batman neighbors, Yggdrasil address). The API responds with VPN configuration, paid client lists, and firmware update info.
+Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API responds with VPN configuration, sharing budgets, the guest-gateway election result, paid client lists, the node's map coordinates, and firmware update info.
 
 ### Gateway election
 
-`parahub-gw-check` monitors WireGuard tunnel health. When the tunnel is active and healthy, it promotes the node to `gw_mode=server` in batman-adv, advertising itself as an internet gateway to Bee nodes.
+Two mechanisms, one per concern:
+
+- **Internet gateway (local)** — `parahub-gw-check` monitors WireGuard tunnel health. When the tunnel is active and healthy, it promotes the node to `gw_mode=server` in batman-adv, advertising itself as an internet gateway to Bee nodes.
+- **Guest terminator (server-side)** — the heartbeat API elects exactly one Bumblebee per mesh island to serve guest-VLAN DHCP and terminate guest traffic into its VPN; `parahub-guest-gateway` applies the result. A single DHCP server per shared guest VLAN — no lease racing between Bumblebees.
+
+### Guest status page
+
+Every node serves a read-only status page at `http://node.parahub.net` — exit state, neighbor radio links, the visitor's own speed tier, and a link to the node's spot on the coverage map. It keeps working with the internet down. The page runs as a second uhttpd instance (`:8080`, docroot `/www-status`), so LuCI stays unreachable from the guest zone as before. Resolution is split-horizon: the node's own dnsmasq plus a `10.255.255.1/32` loopback anycast on every node — plain routing delivers guests to the elected terminator's page and LAN clients to their own node's. The name is deliberately plain HTTP outside `parahub.io`: the platform serves HSTS covering its subdomains, which would force-upgrade the page to https that the guest zone rejects.
 
 ## Scripts
 
@@ -139,6 +147,7 @@ Every 5 minutes, nodes phone home to the Parahub API with status (uptime, client
 | `parahub-heartbeat` | Status reporting + VPN auto-config |
 | `parahub-autoupdate` | OTA firmware updates with SHA256 verification |
 | `parahub-gw-check` | Gateway health monitoring + batman-adv mode promotion |
+| `parahub-guest-gateway` | Applies the per-island guest-gateway election result — toggles guest-VLAN DHCP (called by heartbeat) |
 | `parahub-speed-control` | Per-client bandwidth shaping on guest network |
 | `parahub-vps-setup` | WireGuard tunnel configuration (called by heartbeat) |
 | `parahub-mullvad` | Optional Mullvad VPN for lower-latency guest exit |
