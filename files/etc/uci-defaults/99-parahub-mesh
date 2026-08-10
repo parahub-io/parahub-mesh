@@ -1006,6 +1006,11 @@ if [ "$role" = bee ]; then
 else
     [ "$INTERFACE" = guest ] || exit 0
     /usr/bin/parahub-speed-control init
+    # init recreates the nft table, so the paid set is empty and every pass
+    # holder already holding a lease drops to the free tier until a beat
+    # refills it. Kick one now instead of waiting up to 5 min for cron
+    # (parahub-heartbeat self-serializes, so a flapping iface cannot pile up).
+    /usr/bin/parahub-heartbeat >/dev/null 2>&1 &
 fi
 HOTEOF
 chmod +x /etc/hotplug.d/iface/30-parahub-speed

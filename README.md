@@ -129,6 +129,8 @@ Nodes check `manifest.json` nightly, compare SHA256, and auto-sysupgrade. Node i
 
 Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API responds with VPN configuration, sharing budgets, the guest-gateway election result, paid client lists, the node's map coordinates, and firmware update info.
 
+Beats are also triggered out of band — by a guest DHCP lease and by guest-interface bringup — so a device with a full-speed pass is unshaped within seconds of joining instead of at the next scheduled beat.
+
 ### Gateway election
 
 Two mechanisms, one per concern:

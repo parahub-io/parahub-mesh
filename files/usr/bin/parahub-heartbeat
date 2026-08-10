@@ -1,5 +1,16 @@
 #!/bin/sh
 # Phone-home heartbeat to Parahub cloud
+
+# Serialize runs: cron is no longer the only trigger — a guest DHCP lease
+# (/etc/hotplug.d/dhcp/20-parahub-paid) and a guest ifup both kick a beat, and
+# two runners rewriting the paid_clients set (flush → add each) can interleave
+# into a set that is missing an IP until the next beat. -n rather than waiting:
+# a second runner would only redo what the holder is already doing.
+if [ -z "$PARAHUB_HB_LOCK" ] && command -v flock >/dev/null 2>&1; then
+    export PARAHUB_HB_LOCK=1
+    exec flock -n /tmp/parahub-heartbeat.lock "$0" "$@"
+fi
+
 PARAHUB_API_YGG="http://[<YGG_ADDR_MAIN>]/api/v1/iot/mesh/heartbeat"
 PARAHUB_API_PUBLIC="https://parahub.io/api/v1/iot/mesh/heartbeat"
 HEARTBEAT_KEY=$(grep '^HEARTBEAT_KEY=' /etc/parahub/secrets 2>/dev/null | cut -d= -f2)

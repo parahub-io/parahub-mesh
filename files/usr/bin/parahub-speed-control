@@ -26,6 +26,26 @@ guest_iface() {
     ubus call network.interface.guest status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null
 }
 
+# Paid clients are exempt on egress through the fw mark: nft `speed_mark` runs
+# at the forward hook, i.e. before the guest-side qdisc, so the prio-2 fw filter
+# sees mark 0x20 and wins over the per-guest classes.
+#
+# The ingress path cannot use it. The ingress qdisc and the mirred redirect run
+# before netfilter, so every packet reaches ifb-guest with mark 0 and the prio-5
+# per-IP filter would cap a paid client's UPLOAD at the free rate — full speed
+# one way only. Mirror the nft set as prio-3 source filters instead: after the
+# IPv6 exemption (prio 1), before the per-guest classes (prio 5).
+paid_sync_ingress() {
+    tc qdisc show dev ifb-guest 2>/dev/null | grep -q '^qdisc htb' || return 0
+    tc filter del dev ifb-guest parent 1: prio 3 2>/dev/null
+    for IP in $(nft list set inet parahub paid_clients 2>/dev/null | tr '\n' ' ' \
+                | sed -n 's/.*elements = {\([^}]*\)}.*/\1/p' | tr ',' ' '); do
+        case "$IP" in ''|*[!0-9.]*) continue ;; esac
+        tc filter add dev ifb-guest parent 1: protocol ip prio 3 \
+            u32 match ip src "$IP/32" flowid 1:20
+    done
+}
+
 case "$1" in
   init)
     # --- Guest speed control (Bumblebee) ---
@@ -187,11 +207,13 @@ case "$1" in
   add)
     [ -z "$2" ] && echo "Usage: $0 add <ip>" && exit 1
     nft add element inet parahub paid_clients "{ $2 }" 2>/dev/null
+    paid_sync_ingress
     logger -t parahub-speed "Added paid client: $2"
     ;;
   remove)
     [ -z "$2" ] && echo "Usage: $0 remove <ip>" && exit 1
     nft delete element inet parahub paid_clients "{ $2 }" 2>/dev/null
+    paid_sync_ingress
     logger -t parahub-speed "Removed paid client: $2"
     ;;
   list)
@@ -199,6 +221,7 @@ case "$1" in
     ;;
   flush)
     nft flush set inet parahub paid_clients 2>/dev/null
+    paid_sync_ingress
     ;;
   *)
     echo "Usage: $0 {init|sync_guests|init_host|stop_host|add <ip>|remove <ip>|list|flush}"

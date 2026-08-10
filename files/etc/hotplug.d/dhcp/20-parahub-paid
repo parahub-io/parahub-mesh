@@ -1,0 +1,43 @@
+#!/bin/sh
+# Parahub Mesh — instant mesh-pass activation on a guest DHCP lease.
+#
+# A bound device only leaves the free tier once the backend has translated its
+# MAC into this node's paid_clients IP, and that translation rides the 5-minute
+# heartbeat. Without this hook a pass holder is shaped at the free rate for up
+# to 5 minutes every time it joins, roams onto a new lease, or the shaper is
+# re-initialized (nft table flushed) — the pass reads as "not working".
+# dnsmasq dispatches lease events through procd (ubus hotplug.dhcp), so the
+# heartbeat fires within seconds of the DHCPACK instead.
+#
+# Guards, in order: lease events only, guest subnet only, nothing to gain for
+# an IP that is already unshaped, and at most one kick per DEBOUNCE seconds so
+# a lease storm cannot become a heartbeat storm. Concurrency with the cron
+# heartbeat is handled by the lock inside parahub-heartbeat itself.
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "update" ] || exit 0
+[ -n "$IPADDR" ] || exit 0
+[ "$(cat /etc/parahub/role 2>/dev/null)" = "bee" ] && exit 0
+[ -x /usr/bin/parahub-heartbeat ] || exit 0
+# Owner's speed-limit kill switch: with shaping off nobody is capped, so there
+# is no tier for a beat to lift (same gate as the ifup shaping hotplug).
+/etc/init.d/parahub-speed enabled 2>/dev/null || exit 0
+
+DEBOUNCE=60
+STATE=/tmp/parahub-paid-kick
+
+GUEST_PREFIX=$(uci -q get network.guest.ipaddr | awk -F. 'NF==4 {print $1"."$2"."$3"."}')
+[ -n "$GUEST_PREFIX" ] || exit 0
+case "$IPADDR" in "$GUEST_PREFIX"*) ;; *) exit 0 ;; esac
+
+nft get element inet parahub paid_clients "{ $IPADDR }" >/dev/null 2>&1 && exit 0
+
+NOW=$(date +%s)
+LAST=$(cat "$STATE" 2>/dev/null)
+case "$LAST" in ''|*[!0-9]*) LAST=0 ;; esac
+[ $((NOW - LAST)) -lt "$DEBOUNCE" ] && exit 0
+echo "$NOW" > "$STATE"
+
+logger -t parahub-paid-kick "Guest lease $IPADDR ($MACADDR) not in paid set — kicking heartbeat"
+# Detached: procd waits for the hotplug script, and a heartbeat is a couple of
+# seconds of curl the DHCP path should not sit through.
+/usr/bin/parahub-heartbeat >/dev/null 2>&1 &
