@@ -1,6 +1,6 @@
 # Parahub Mesh — Peering Agreement
 
-**Status: v0.10 — DRAFT (pending legal review). Not yet effective.**
+**Status: v0.11 — DRAFT (pending legal review). Not yet effective.**
 
 Sections 1–4 and the *Definition of terms* below are the **Pico Peering Agreement
 v1.0**, maintained by volunteers at <http://picopeer.net> and reproduced here
@@ -84,14 +84,17 @@ right to scale back or withdraw it).*
   without notice.
 * **5.5 Egress / mere-conduit.** Guest traffic egresses to the open internet from the IP
   address of a VPN gateway — by default a Parahub gateway whose own exit is a commercial VPN
-  provider located in Portugal, or a VPN account the node owner has configured directly on
-  the node — and never from a node owner's own public IP address. The encrypted tunnel traverses the owner's access line, but
-  the owner does not originate that traffic, choose its recipient, or modify it, and so acts
-  solely as an intermediary conduit ("simples transporte") under Article 14 of Decreto-Lei
-  7/2004 (transposing Directive 2000/31/EC) and Article 4 of Regulation (EU) 2022/2065
-  (Digital Services Act). If a node's own tunnel is unavailable, its guest traffic may cross
-  the mesh and egress through another node's tunnel; if neither a tunnel nor a mesh gateway
-  can be reached, guest traffic is isolated (no internet).
+  provider located in Portugal, or a VPN account a node owner has configured directly on a
+  node — and never from a node owner's own public IP address. On its way to that gateway,
+  traffic may cross the radios and access lines of other nodes. The mesh carries other
+  transit flows the same way: the uplink of nodes that have no internet line of their own
+  (whose local devices egress through the same VPN gateways), the encrypted overlay network
+  that interconnects nodes, and encrypted tunnels linking nodes of the same owner. An owner
+  whose equipment relays any of these flows does not originate it, choose its recipient, or
+  modify it, and so acts solely as an intermediary conduit ("simples transporte") under
+  Article 14 of Decreto-Lei 7/2004 (transposing Directive 2000/31/EC) and Article 4 of
+  Regulation (EU) 2022/2065 (Digital Services Act). If no VPN gateway can be reached, guest
+  traffic is isolated (no internet).
 * **5.6 The Association.** Parahub — Associação (NIPC 519 190 904) publishes and
   maintains these amendments and operates the shared VPN egress. In respect of that
   egress it likewise acts as a mere conduit under the instruments cited in 5.5, and will

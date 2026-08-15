@@ -55,8 +55,12 @@ fi
 # Wireless: mesh neighbors (signal per peer) + local guest client count.
 # Uses the rpcd iwinfo ubus object (present on both roles via luci) instead
 # of the iwinfo CLI, which bees do not ship.
-MESH_SSID="parahub.io/mesh"
-FREE_SSID="parahub.io/free"
+# SSIDs come from the island identity baked into the image at build time —
+# a static, root-owned file (unlike map_link, which is network-derived and
+# must never be sourced here).
+[ -f /etc/parahub/home ] && . /etc/parahub/home
+MESH_SSID="${MESH_ID:-parahub.io/mesh}"
+FREE_SSID="${FREE_SSID:-parahub.io/free}"
 NEIGHBORS=""
 GUESTS_LOCAL=0
 for dev in $(ubus call iwinfo devices 2>/dev/null | jsonfilter -e '@.devices[*]'); do

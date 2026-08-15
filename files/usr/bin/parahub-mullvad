@@ -16,6 +16,11 @@ set -e
 PARAHUB_DIR="/etc/parahub"
 ACCOUNT_FILE="$PARAHUB_DIR/mullvad_account"
 
+# Island identity (build-time; only used for display strings here)
+[ -f /etc/parahub/home ] && . /etc/parahub/home
+HOME_DOMAIN="${HOME_DOMAIN:-parahub.io}"
+FREE_SSID="${FREE_SSID:-${HOME_DOMAIN}/free}"
+
 # ============================================================================
 # Helpers
 # ============================================================================
@@ -26,6 +31,20 @@ find_guest_forwarding() {
     while uci -q get "firewall.@forwarding[$idx]" >/dev/null 2>&1; do
         local src=$(uci -q get "firewall.@forwarding[$idx].src")
         if [ "$src" = "guest" ]; then
+            echo "$idx"
+            return 0
+        fi
+        idx=$((idx + 1))
+    done
+    return 1
+}
+
+# Find the firewall forwarding index where src=transit (riders' VPN egress)
+find_transit_forwarding() {
+    local idx=0
+    while uci -q get "firewall.@forwarding[$idx]" >/dev/null 2>&1; do
+        local src=$(uci -q get "firewall.@forwarding[$idx].src")
+        if [ "$src" = "transit" ]; then
             echo "$idx"
             return 0
         fi
@@ -172,9 +191,12 @@ set firewall.@zone[-1].mtu_fix='1'
 add_list firewall.@zone[-1].network='mullvad_local'
 FW_EOF
 
-    # Switch guest forwarding to mullvad_local
+    # Switch guest + transit (riders' egress) forwardings to mullvad_local
     local fwd_idx
     if fwd_idx=$(find_guest_forwarding); then
+        uci set "firewall.@forwarding[$fwd_idx].dest=mullvad_local"
+    fi
+    if fwd_idx=$(find_transit_forwarding); then
         uci set "firewall.@forwarding[$fwd_idx].dest=mullvad_local"
     fi
     uci commit firewall
@@ -202,7 +224,7 @@ ACCT_EOF
     echo ""
     echo "Done! Guest traffic now routes directly through Mullvad."
     echo "Server: $SERVER_HOST ($COUNTRY)"
-    echo "Test: connect to parahub.io/free, visit https://am.i.mullvad.net"
+    echo "Test: connect to ${FREE_SSID}, visit https://am.i.mullvad.net"
 }
 
 # ============================================================================
@@ -220,7 +242,7 @@ cmd_status() {
         wg show mullvad_local 2>/dev/null || echo "WireGuard interface: not up"
     else
         echo "Mode: VPS GATEWAY (WireGuard)"
-        echo "VPS: <MADRID_VPS_IP> -> Mullvad"
+        echo "VPS: $(uci -q get network.vps_gateway.endpoint_host || echo 'not configured') -> upstream VPN"
         echo ""
         wg show vps_gateway 2>/dev/null || echo "VPS gateway: not active"
     fi
@@ -261,9 +283,12 @@ cmd_remove() {
         uci delete "firewall.@zone[$zone_idx]"
     fi
 
-    # Switch guest forwarding back to vps_gateway
+    # Switch guest + transit forwardings back to vps_gateway
     local fwd_idx
     if fwd_idx=$(find_guest_forwarding); then
+        uci set "firewall.@forwarding[$fwd_idx].dest=vps_gateway"
+    fi
+    if fwd_idx=$(find_transit_forwarding); then
         uci set "firewall.@forwarding[$fwd_idx].dest=vps_gateway"
     fi
     uci commit firewall

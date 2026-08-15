@@ -1,0 +1,48 @@
+# island.conf — build-time identity of a mesh island.
+#
+# You only need this file to run YOUR OWN island: your backend, your domain,
+# your firmware feed. Copy it to island.conf (gitignored — your identity
+# never lands in the repo), edit the values, rebuild. Without island.conf
+# the build uses the parahub.io defaults below, which means the nodes phone
+# home to parahub.io and auto-update from its firmware feed.
+#
+# Values are sourced by bash and baked into the image as /etc/parahub/home;
+# they must not contain quotes, '&', '|', backslashes or newlines
+# (build.sh enforces this).
+
+# Platform apex domain: heartbeat API, OTA firmware feed, and the in-mesh
+# dnsmasq apex ride for clients.
+HOME_DOMAIN="parahub.io"
+
+# Yggdrasil address of the platform backend. Leave EMPTY for an HTTPS-only
+# island: no overlay path for heartbeat/OTA, no in-mesh apex AAAA, no ygg
+# NTP — everything falls back to HTTPS against HOME_DOMAIN.
+HOME_YGG="<YGG_ADDR_MAIN>"
+
+# Static Yggdrasil peers bumblebees connect to (space-separated URIs).
+# Empty = no static peers (bees always discover over the mesh regardless).
+YGG_PEERS="tls://<NUREMBERG_VPS_IP>:443 tls://<MADRID_VPS_IP>:443"
+
+# Guest status page domain (plain HTTP, split-horizon DNS). It MUST sit
+# OUTSIDE the platform apex: a platform serving HSTS includeSubDomains
+# force-upgrades every subdomain to https, and the guest zone rejects :443 —
+# the page would be dead on arrival. Its public zone should carry
+# A = 10.255.255.1 (the on-node anycast) for DoH/VPN-DNS clients.
+STATUS_DOMAIN="node.parahub.net"
+
+# Mesh community identity: 802.11s mesh id + SAE key (8-63 chars). The pair
+# defines which nodes auto-peer into one island. The key is NOT a secret —
+# it encrypts radio frames and keeps strangers off the transport; island
+# privacy never depends on it (these sources are public anyway).
+MESH_ID="parahub.io/mesh"
+MESH_KEY="ndIPclyqSn9LaCki"
+
+# Guest (open) and private WiFi SSIDs. FREE_SSID doubles as the guest-VAP
+# classifier in node telemetry — keep it in sync with the backend's
+# GUEST_WIFI_SSID setting.
+FREE_SSID="parahub.io/free"
+PRIVATE_SSID="Parahub"
+
+# There is deliberately NO private WiFi password here: it is per-node/
+# per-owner runtime state (shown and changed via the platform UI), not
+# island identity.

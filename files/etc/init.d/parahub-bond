@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# Replay the last same-owner bond config at boot so the cross-building L2
+# returns before the first heartbeat (which then keeps it reconciled).
+START=99
+
+start() {
+    /usr/bin/parahub-bond boot
+}
+
+stop() {
+    # Links only — keep /etc/parahub/bond.json so the bond returns on start.
+    # A real teardown (config removal + DHCP restore) comes from the
+    # heartbeat calling `parahub-bond off`.
+    local l
+    for l in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
+        ip link del "${l%%@*}" 2>/dev/null
+    done
+    ip link del wg_bond 2>/dev/null
+    rm -f /tmp/parahub-bond.applied
+}

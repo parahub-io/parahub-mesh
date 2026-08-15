@@ -1,0 +1,130 @@
+#!/bin/sh
+# Same-owner private-L2 bonding: GRETAP over WireGuard over the transit VLAN.
+# The backend computes hub/spoke config per owner per mesh island and ships it
+# in the heartbeat reply; this script applies it idempotently. The tunnels are
+# runtime links (not netifd-managed): a netifd reload can drop the bridge
+# enslavement, so the cheap re-assert below runs on every heartbeat, and the
+# boot path replays the last config before the first beat.
+#
+# Usage:
+#   parahub-bond apply '<bond json>'   (from parahub-heartbeat)
+#   parahub-bond boot                  (init.d — replay /etc/parahub/bond.json)
+#   parahub-bond off                   (no bond in the reply — tear down)
+#
+# MTU chain: bat0 1610 > bat0.30 1610 > wg_bond 1542 > gretap 1500 — full
+# Ethernet frames cross buildings, batman-adv fragments over the 1500 radio
+# hardifs. The spoke suppresses its private DHCP pool (one L2 = one master);
+# teardown restores it so a lost bond never leaves a building leaseless.
+
+CONF=/etc/parahub/bond.json
+STATE=/tmp/parahub-bond.applied
+DHCP_MARKER=/etc/parahub/bond_dhcp_suppressed
+WG_KEY=/etc/parahub/wg_vps_private.key
+WG_PORT=51830
+
+[ "$(cat /etc/parahub/role 2>/dev/null)" = "bumblebee" ] || exit 0
+
+ACTION="$1"
+
+restore_dhcp() {
+    if [ -f "$DHCP_MARKER" ]; then
+        uci -q delete dhcp.private.ignore
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart
+        rm -f "$DHCP_MARKER"
+        logger -t parahub-bond "Bond down: local private DHCP restored"
+    fi
+}
+
+suppress_dhcp() {
+    if [ "$(uci -q get dhcp.private.ignore)" != "1" ]; then
+        uci set dhcp.private.ignore='1'
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart
+        touch "$DHCP_MARKER"
+        logger -t parahub-bond "Spoke: local private DHCP suppressed (hub is the pool master)"
+    fi
+}
+
+teardown_links() {
+    local l
+    for l in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
+        ip link del "${l%%@*}" 2>/dev/null
+    done
+    ip link del wg_bond 2>/dev/null
+    rm -f "$STATE"
+}
+
+case "$ACTION" in
+    off)
+        rm -f "$CONF"
+        teardown_links
+        restore_dhcp
+        exit 0
+        ;;
+    boot)
+        [ -s "$CONF" ] || exit 0
+        JSON=$(cat "$CONF")
+        ;;
+    apply)
+        JSON="$2"
+        [ -n "$JSON" ] || exit 1
+        ;;
+    *)
+        echo "Usage: $0 apply '<json>' | boot | off" >&2
+        exit 1
+        ;;
+esac
+
+ROLE_B=$(jsonfilter -s "$JSON" -e '$.role' 2>/dev/null)
+LOCAL_IP=$(jsonfilter -s "$JSON" -e '$.local_ip' 2>/dev/null)
+[ -n "$ROLE_B" ] && [ -n "$LOCAL_IP" ] || { logger -t parahub-bond "Malformed bond config, ignoring"; exit 1; }
+[ -f "$WG_KEY" ] || { logger -t parahub-bond "No WG private key, cannot bond"; exit 1; }
+
+HASH=$(echo "$JSON" | sha256sum | cut -d' ' -f1)
+
+# Full rebuild when the config changed or the WG interface is missing
+if [ "$(cat "$STATE" 2>/dev/null)" != "$HASH" ] || ! ip link show wg_bond >/dev/null 2>&1; then
+    teardown_links
+    ip link add wg_bond type wireguard || exit 1
+    wg set wg_bond listen-port "$WG_PORT" private-key "$WG_KEY"
+    ip addr add "${LOCAL_IP}/16" dev wg_bond
+    ip link set wg_bond mtu 1542 up
+
+    i=0
+    while :; do
+        PK=$(jsonfilter -s "$JSON" -e "\$.peers[$i].pubkey" 2>/dev/null)
+        [ -n "$PK" ] || break
+        EP=$(jsonfilter -s "$JSON" -e "\$.peers[$i].endpoint_ip" 2>/dev/null)
+        BIP=$(jsonfilter -s "$JSON" -e "\$.peers[$i].bond_ip" 2>/dev/null)
+        # Keepalive keeps the pair through NAT-less silence and detects a
+        # re-keyed peer within minutes
+        wg set wg_bond peer "$PK" endpoint "${EP}:${WG_PORT}" \
+            allowed-ips "${BIP}/32" persistent-keepalive 25
+        GT="bond_gt$(echo "$BIP" | awk -F. '{print $3"_"$4}')"
+        ip link add "$GT" type gretap local "$LOCAL_IP" remote "$BIP" ttl 64 2>/dev/null
+        ip link set "$GT" mtu 1500 up
+        i=$((i + 1))
+    done
+    echo "$HASH" > "$STATE"
+    [ "$ACTION" = "boot" ] || echo "$JSON" > "$CONF"
+    logger -t parahub-bond "Bond applied: role=$ROLE_B peers=$i local=$LOCAL_IP"
+fi
+
+# Cheap re-assert every call: netifd reloads rebuild br-private and silently
+# drop runtime-enslaved ports
+for GT in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
+    GT="${GT%%@*}"
+    if [ ! -d "/sys/class/net/br-private/brif/$GT" ]; then
+        ip link set "$GT" master br-private 2>/dev/null && \
+            logger -t parahub-bond "Re-enslaved $GT into br-private"
+    fi
+done
+
+if [ "$ROLE_B" = "spoke" ]; then
+    suppress_dhcp
+else
+    restore_dhcp
+fi
+
+exit 0

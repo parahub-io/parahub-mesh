@@ -10,6 +10,17 @@
 # Read firmware role (written by build.sh)
 ROLE=$(cat /etc/parahub/role 2>/dev/null || echo "bumblebee")
 
+# Island identity (written by build.sh from island.conf; defaults = the
+# parahub.io island). The file ships inside the image, so it re-arrives on
+# every OTA — flashing another island's firmware re-points the node wholesale.
+# An explicitly EMPTY HOME_YGG/YGG_PEERS means "feature off" (HTTPS-only
+# island), hence the ${VAR-default} (not :-) fallbacks below.
+[ -f /etc/parahub/home ] && . /etc/parahub/home
+HOME_DOMAIN="${HOME_DOMAIN:-parahub.io}"
+HOME_YGG="${HOME_YGG-<YGG_ADDR_MAIN>}"
+YGG_PEERS="${YGG_PEERS-tls://<NUREMBERG_VPS_IP>:443 tls://<MADRID_VPS_IP>:443}"
+STATUS_DOMAIN="${STATUS_DOMAIN:-node.parahub.net}"
+
 # ============================================================================
 # 0. SYSUPGRADE KEEP-LIST SYNC
 # ============================================================================
@@ -28,12 +39,84 @@ if [ -f /rom/etc/sysupgrade.conf ]; then
 fi
 
 # ============================================================================
+# 0b. SSH KEY CONVERGENCE
+# ============================================================================
+# Only the island server holds a key on a node: it is what the /iot device
+# console runs on (WiFi config, VPN, diagnostics). No personal key ships —
+# whoever hands out a router keeps no private way back into it.
+#
+# /etc/dropbear/ is in the keep-list (host keys must stay stable), so a key
+# dropped from the shipped file survives on already-deployed nodes forever.
+# Retiring one therefore takes an explicit entry below. Matching is by key
+# material: a key the node's owner added themselves is never touched.
+RETIRED_SSH_KEYS="
+AAAAC3NzaC1lZDI1NTE5AAAAILcethx5tVJWXTj4GjG7h75Fr3IKrwdkpBRc8sN6uRrA
+AAAAC3NzaC1lZDI1NTE5AAAAIO/qBTkaOKR3UPRHzE0dgLK8IRMvTAkL9UcEV60vkY0N
+"
+if [ -f /etc/dropbear/authorized_keys ]; then
+    for retired in $RETIRED_SSH_KEYS; do
+        if grep -qF "$retired" /etc/dropbear/authorized_keys; then
+            grep -vF "$retired" /etc/dropbear/authorized_keys > /tmp/authorized_keys.$$
+            cat /tmp/authorized_keys.$$ > /etc/dropbear/authorized_keys
+            rm -f /tmp/authorized_keys.$$
+            logger -t parahub-mesh "Removed a retired SSH key from authorized_keys"
+        fi
+    done
+fi
+# ...and the shipped key must be there, or the node is unmanageable
+if [ -f /rom/etc/dropbear/authorized_keys ]; then
+    while IFS= read -r line; do
+        case "$line" in ''|'#'*) continue ;; esac
+        grep -qxF "$line" /etc/dropbear/authorized_keys 2>/dev/null \
+            || echo "$line" >> /etc/dropbear/authorized_keys
+    done < /rom/etc/dropbear/authorized_keys
+fi
+
+# ============================================================================
+# 0c. GUEST SUBNET DERIVATION
+# ============================================================================
+# Guest net = 10.G1.G2.0/24 from MAC octets 5,6 — the NIC-specific tail.
+# It must NOT come from octets 2,3: those are the vendor OUI, so every node of
+# the same make derives the SAME guest subnet, and two of them on one island
+# then hold the same gateway .1 on the shared guest VLAN (bat0.10) — a
+# duplicate address that goes guest-visible the moment the election seats
+# either of them as terminator. Both branches of section 1 call this.
+# Args: <mac> <private O1> <private O2>. Sets GUEST_SUBNET (network address,
+# no /24) and GUEST_IP.
+derive_guest() {
+    _g1=$(echo "$1" | awk -F: '{printf "%d", "0x"$5}')
+    _g2=$(echo "$1" | awk -F: '{printf "%d", "0x"$6}')
+    # -1 = "no private subnet to dodge" (keys without PRIVATE_SUBNET); never
+    # equal to a real octet, so the guard below simply never fires.
+    _p1="${2:--1}"
+    _p2="${3:--1}"
+    # Second octet: never 0 or 255, remapped one step off the private remap so
+    # an all-equal MAC tail cannot converge on it. 255 staying impossible is
+    # what keeps the status anycast 10.255.255.1 outside every guest subnet.
+    [ "$_g1" -eq 0 ] && _g1=2
+    [ "$_g1" -eq 255 ] && _g1=253
+    # ...and off the vps_gateway WireGuard pool 10.99.0.0/16.
+    [ "$_g1" -eq 99 ] && _g1=98
+    # Third octet: step off the two /24s that would swallow an address this
+    # node holds elsewhere — the mesh gateway anycast 10.250.250.1 and the
+    # node's own private subnet (octets 4,5 vs 5,6 collide only when
+    # o4==o5==o6). Both are rare; neither is worth shipping as a dead node.
+    while :; do
+        if [ "$_g1" -eq 250 ] && [ "$_g2" -eq 250 ]; then _g2=$(( (_g2 + 1) % 256 )); continue; fi
+        if [ "$_g1" -eq "$_p1" ] && [ "$_g2" -eq "$_p2" ]; then _g2=$(( (_g2 + 1) % 256 )); continue; fi
+        break
+    done
+    GUEST_SUBNET="10.${_g1}.${_g2}.0"
+    GUEST_IP="10.${_g1}.${_g2}.1"
+}
+
+# ============================================================================
 # 1. IDENTITY GENERATION
 # ============================================================================
 
-PRIVATE_SSID="Parahub"
-MESH_ID="parahub.io/mesh"
-PUBLIC_SSID="parahub.io/free"
+PRIVATE_SSID="${PRIVATE_SSID:-Parahub}"
+MESH_ID="${MESH_ID:-${HOME_DOMAIN}/mesh}"
+PUBLIC_SSID="${FREE_SSID:-${HOME_DOMAIN}/free}"
 
 if [ -f /etc/parahub/keys ] && grep -q "^NODE_MAC=" /etc/parahub/keys; then
     # OTA update — /etc/parahub/keys preserved by sysupgrade.conf
@@ -47,6 +130,24 @@ if [ -f /etc/parahub/keys ] && grep -q "^NODE_MAC=" /etc/parahub/keys; then
     PRIV_IP="${PRIV_SUBNET%0}1"
     GUEST_SUBNET="${GUEST_SUBNET%/24}"
     GUEST_IP="${GUEST_SUBNET%0}1"
+
+    # One-shot repair of an OUI-derived guest subnet (nodes first flashed
+    # before this derivation existed). keys is rewritten further down from
+    # these variables, so re-deriving here IS the whole migration. Idempotent:
+    # the repaired subnet no longer matches the OUI pattern, and in the case
+    # where the NIC tail happens to equal the OUI bytes, re-deriving returns
+    # the same value. Guests lose their leases — free inside an upgrade reboot,
+    # which drops them anyway.
+    OUI_G1=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$2}')
+    OUI_G2=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$3}')
+    [ "$OUI_G1" -eq 0 ] && OUI_G1=2
+    [ "$OUI_G1" -eq 255 ] && OUI_G1=253
+    if [ "$GUEST_SUBNET" = "10.${OUI_G1}.${OUI_G2}.0" ]; then
+        OLD_GUEST_SUBNET="$GUEST_SUBNET"
+        derive_guest "$BASE_MAC" \
+            "$(echo "$PRIV_SUBNET" | cut -d. -f2)" "$(echo "$PRIV_SUBNET" | cut -d. -f3)"
+        logger -t parahub-mesh "Guest subnet renumbered off the vendor OUI: ${OLD_GUEST_SUBNET}/24 -> ${GUEST_SUBNET}/24"
+    fi
 
     # Preserve an admin-customized private WiFi identity across the wireless
     # regeneration below. Sections 5/10 rebuild wireless from scratch on every
@@ -92,32 +193,43 @@ else
     PRIV_O1=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$4}')
     PRIV_O2=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$5}')
 
-    # Guest: octets 2,3 → 10.G1.G2.0/24 (guaranteed different from private since different MAC positions)
-    GUEST_O1=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$2}')
-    GUEST_O2=$(echo "$BASE_MAC" | awk -F: '{printf "%d", "0x"$3}')
-
     # Avoid 0 and 255 in second octet (reserved)
     [ "$PRIV_O1" -eq 0 ] && PRIV_O1=1
     [ "$PRIV_O1" -eq 255 ] && PRIV_O1=254
-    [ "$GUEST_O1" -eq 0 ] && GUEST_O1=2
-    [ "$GUEST_O1" -eq 255 ] && GUEST_O1=253
+    # ...and the vps_gateway WireGuard pool 10.99.0.0/16, which a private
+    # subnet landing inside would shadow (1 device in 256 has o4 == 0x63).
+    [ "$PRIV_O1" -eq 99 ] && PRIV_O1=98
+    # ...and the /24 holding the mesh gateway anycast 10.250.250.1.
+    [ "$PRIV_O1" -eq 250 ] && [ "$PRIV_O2" -eq 250 ] && PRIV_O2=249
 
     PRIV_SUBNET="10.${PRIV_O1}.${PRIV_O2}.0"
     PRIV_IP="10.${PRIV_O1}.${PRIV_O2}.1"
-    GUEST_SUBNET="10.${GUEST_O1}.${GUEST_O2}.0"
-    GUEST_IP="10.${GUEST_O1}.${GUEST_O2}.1"
+    derive_guest "$BASE_MAC" "$PRIV_O1" "$PRIV_O2"
 fi
+
+# Transit (node-uplink) address on the neutral-transport VLAN bat0.30: one
+# flat 172.30.0.0/16 island-wide, host part = the private subnet's two MAC
+# octets (with its 0/255 remap), so nodes are directly adjacent — no host
+# routes — and a gateway's transit IP is derivable from its mesh MAC. The
+# remapped second octet is never 0 or 255, so the host part can never be
+# the /16 network or broadcast address.
+TRANSIT_IP="172.30.$(echo "$PRIV_SUBNET" | cut -d. -f2).$(echo "$PRIV_SUBNET" | cut -d. -f3)"
 
 # ============================================================================
 # 3. KEY GENERATION
 # ============================================================================
 
-# Shared private WiFi key — default for seamless 802.11r roaming. On OTA the
-# admin-set value captured above (or keys' PRIVATE_WIFI_KEY) wins; only a fresh
-# flash falls back to the default.
-PRIVATE_KEY="${PRIVATE_KEY:-parahub.io}"
-# Shared mesh SAE key — same across all Parahub nodes for auto-peering
-MESH_KEY="ndIPclyqSn9LaCki"
+# Private WiFi key. Precedence: live UCI value captured above (admin-set,
+# survives OTA) > keys' PRIVATE_WIFI_KEY (single-band nodes have no private
+# AP, so no UCI value to capture) > random on a fresh flash. The mesh is
+# neutral transport — a well-known default here would be a door into every
+# island node's LAN, so standalone nodes start with a per-node secret; the
+# backend aligns SSID+key across an owner's fleet for 802.11r roaming.
+PRIVATE_KEY="${PRIVATE_KEY:-${PRIVATE_WIFI_KEY:-$(head -c 128 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 12)}}"
+# Shared mesh SAE key — same across the island's nodes for auto-peering.
+# Not a secret: it only encrypts radio frames and keeps strangers off the
+# transport; island privacy never depends on it.
+MESH_KEY="${MESH_KEY:-ndIPclyqSn9LaCki}"
 # Random root password for SSH + LuCI (unique per node). Reuse the existing one
 # on OTA (sourced from keys above) so it stays stable across updates instead of
 # rotating every night; generate a fresh one only on a first flash.
@@ -218,6 +330,14 @@ set network.loopback.ipaddr='127.0.0.1'
 set network.loopback.netmask='255.0.0.0'
 
 # --- bat0 (batman-adv, client mode — uses Bumblebee as gateway) ---
+# --- bat0 MTU 1610: full 1500-byte Ethernet frames must survive the bond
+#     encapsulation chain (gretap 1500 + 38 GRE/eth + 60 WG = 1598 on the
+#     transit VLAN); batman-adv fragments transparently over the 1500-byte
+#     radio hardifs. In L2 there is no PMTUD, so headroom must be explicit. ---
+set network.bat0_dev=device
+set network.bat0_dev.name='bat0'
+set network.bat0_dev.mtu='1610'
+
 set network.bat0=interface
 set network.bat0.proto='batadv'
 set network.bat0.routing_algo='BATMAN_V'
@@ -248,12 +368,30 @@ set network.bat0_guest.ifname='bat0'
 set network.bat0_guest.vid='10'
 set network.bat0_guest.name='bat0.10'
 
-# --- private bridge (bat0 + LAN ethernet) ---
+# --- transit VLAN over batman (bat0.30): node-uplink only. Carries the
+#     island's node-to-node L3 (gateway fallback for WAN-less nodes,
+#     heartbeat/OTA egress, yggdrasil link-local peering) — never any
+#     owner's private L2. ---
+set network.bat0_transit=device
+set network.bat0_transit.type='8021q'
+set network.bat0_transit.ifname='bat0'
+set network.bat0_transit.vid='30'
+set network.bat0_transit.name='bat0.30'
+set network.bat0_transit.mtu='1610'
+
+set network.transit=interface
+set network.transit.device='bat0.30'
+set network.transit.proto='static'
+set network.transit.ipaddr='${TRANSIT_IP}'
+set network.transit.netmask='255.255.0.0'
+
+# --- private bridge (LAN ethernet + private AP; the mesh is NOT a member —
+#     neutral transport: bat0 carries only tagged guest/transit VLANs, the
+#     private L2 stays local to this node) ---
 set network.private_dev=device
 set network.private_dev.type='bridge'
 set network.private_dev.name='br-private'
 delete network.private_dev.ports
-add_list network.private_dev.ports='bat0'
 
 set network.private=interface
 set network.private.device='br-private'
@@ -309,6 +447,14 @@ set network.loopback.ipaddr='127.0.0.1'
 set network.loopback.netmask='255.0.0.0'
 
 # --- bat0 (batman-adv, starts as client — gw-check promotes to server when Mullvad is active) ---
+# --- bat0 MTU 1610: full 1500-byte Ethernet frames must survive the bond
+#     encapsulation chain (gretap 1500 + 38 GRE/eth + 60 WG = 1598 on the
+#     transit VLAN); batman-adv fragments transparently over the 1500-byte
+#     radio hardifs. In L2 there is no PMTUD, so headroom must be explicit. ---
+set network.bat0_dev=device
+set network.bat0_dev.name='bat0'
+set network.bat0_dev.mtu='1610'
+
 set network.bat0=interface
 set network.bat0.proto='batadv'
 set network.bat0.routing_algo='BATMAN_V'
@@ -339,12 +485,30 @@ set network.bat0_guest.ifname='bat0'
 set network.bat0_guest.vid='10'
 set network.bat0_guest.name='bat0.10'
 
-# --- private bridge (bat0 + LAN ethernet) ---
+# --- transit VLAN over batman (bat0.30): node-uplink only. Carries the
+#     island's node-to-node L3 (gateway fallback for WAN-less nodes,
+#     heartbeat/OTA egress, yggdrasil link-local peering) — never any
+#     owner's private L2. ---
+set network.bat0_transit=device
+set network.bat0_transit.type='8021q'
+set network.bat0_transit.ifname='bat0'
+set network.bat0_transit.vid='30'
+set network.bat0_transit.name='bat0.30'
+set network.bat0_transit.mtu='1610'
+
+set network.transit=interface
+set network.transit.device='bat0.30'
+set network.transit.proto='static'
+set network.transit.ipaddr='${TRANSIT_IP}'
+set network.transit.netmask='255.255.0.0'
+
+# --- private bridge (LAN ethernet + private APs; the mesh is NOT a member —
+#     neutral transport: bat0 carries only tagged guest/transit VLANs, the
+#     private L2 stays local to this node) ---
 set network.private_dev=device
 set network.private_dev.type='bridge'
 set network.private_dev.name='br-private'
 delete network.private_dev.ports
-add_list network.private_dev.ports='bat0'
 
 set network.private=interface
 set network.private.device='br-private'
@@ -393,6 +557,24 @@ set network.@rule[-1].priority='100'
 add network route
 set network.@route[-1].interface='guest'
 set network.@route[-1].target='${GUEST_SUBNET}/24'
+set network.@route[-1].table='100'
+
+# --- Policy routing: transit riders → table 100 (VPN egress). Traffic a
+#     WAN-less node masquerades to its transit IP leaves through this
+#     gateway's VPN like guest traffic does, never through the raw WAN —
+#     the relaying owner's ISP line must not carry other homes' traffic
+#     under its own IP. No transit→wan forwarding exists, so a dead VPN
+#     means no egress (kill switch), not a leak. ---
+add network rule
+set network.@rule[-1].src='172.30.0.0/16'
+set network.@rule[-1].lookup='100'
+set network.@rule[-1].priority='101'
+
+# --- Connected route for the transit subnet in table 100 (mirror of the
+#     guest one: replies to riders must go back on-mesh, not into the VPN) ---
+add network route
+set network.@route[-1].interface='transit'
+set network.@route[-1].target='172.30.0.0/16'
 set network.@route[-1].table='100'
 NET_EOF
 
@@ -462,6 +644,16 @@ fi
 if [ -z "$RADIO_5G" ] && [ -n "$RADIO_2G" ]; then
     RADIO_5G="$RADIO_2G"
     DUAL_BAND=false
+fi
+
+# Record whether this node broadcasts the private AP (gated on dual-band
+# below, independent of role). The backend reads it from the heartbeat so a
+# fleet-wide credential rotation targets exactly the nodes that carry the AP.
+# keys was rewritten above this run, so a plain append stays single.
+if [ "$DUAL_BAND" = "true" ]; then
+    echo "PRIVATE_AP=1" >> /etc/parahub/keys
+else
+    echo "PRIVATE_AP=0" >> /etc/parahub/keys
 fi
 
 # Remove all existing wifi-iface sections
@@ -597,6 +789,13 @@ while uci -q delete firewall.@forwarding[0]; do :; done
 while uci -q delete firewall.@rule[0]; do :; done
 while uci -q delete firewall.@redirect[0]; do :; done
 
+# Legacy strip — keep forever: pre-transit gw-check (<= ph53) injected a
+# dynamic guest→br-private opening as an fw4 include and a hand-built SNAT
+# table; both are static zone config now. Harmless after a sysupgrade (the
+# overlay is wiped), load-bearing when this script is re-run on a live node.
+rm -f /usr/share/nftables.d/chain-pre/forward_guest/30-mesh-gw-fallback.nft
+nft delete table inet mesh_gw_fallback 2>/dev/null
+
 if [ "$ROLE" = "bee" ]; then
     # --- Bee: minimal firewall (lan + wan only) ---
     uci batch <<-FW_EOF
@@ -622,6 +821,57 @@ add_list firewall.@zone[-1].network='wan'
 add firewall forwarding
 set firewall.@forwarding[-1].src='lan'
 set firewall.@forwarding[-1].dest='wan'
+
+# --- Zone: transit (bat0.30 + raw bat0). The mesh key is public by design,
+#     so everything on this L2 is untrusted: input only for reachability
+#     probes and yggdrasil peering; masq NATs this node's private clients
+#     to its transit IP when riding a mesh gateway. Raw bat0 is listed as a
+#     device so untagged mesh frames answer to the same REJECT policy. ---
+add firewall zone
+set firewall.@zone[-1].name='transit'
+set firewall.@zone[-1].input='REJECT'
+set firewall.@zone[-1].output='ACCEPT'
+set firewall.@zone[-1].forward='REJECT'
+set firewall.@zone[-1].masq='1'
+set firewall.@zone[-1].mtu_fix='1'
+add_list firewall.@zone[-1].network='transit'
+add_list firewall.@zone[-1].device='bat0'
+
+# --- Forwarding: lan → transit (private clients ride the mesh gateway
+#     when this node has no WAN; NATed to the transit IP by zone masq) ---
+add firewall forwarding
+set firewall.@forwarding[-1].src='lan'
+set firewall.@forwarding[-1].dest='transit'
+
+# --- Transit input rules: ping (gateway reachability probes), ICMPv6
+#     neighbour discovery (link-local resolution for yggdrasil peering),
+#     yggdrasil multicast discovery + fixed listener port 9001 ---
+add firewall rule
+set firewall.@rule[-1].name='Transit ping'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].icmp_type='echo-request'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='Transit ICMPv6 ND'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].family='ipv6'
+add_list firewall.@rule[-1].icmp_type='neighbour-solicitation'
+add_list firewall.@rule[-1].icmp_type='neighbour-advertisement'
+add_list firewall.@rule[-1].icmp_type='destination-unreachable'
+add_list firewall.@rule[-1].icmp_type='packet-too-big'
+add_list firewall.@rule[-1].icmp_type='time-exceeded'
+add_list firewall.@rule[-1].icmp_type='bad-header'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='Transit ygg peering'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='tcpudp'
+set firewall.@rule[-1].dest_port='9001'
+set firewall.@rule[-1].target='ACCEPT'
 
 # --- Standard WAN input rules ---
 add firewall rule
@@ -664,6 +914,9 @@ set firewall.@zone[-1].input='ACCEPT'
 set firewall.@zone[-1].output='ACCEPT'
 set firewall.@zone[-1].forward='ACCEPT'
 add_list firewall.@zone[-1].network='private'
+# wg_bond carries only GRETAP from this owner's own nodes (WG-authenticated,
+# keys distributed by the backend) — private-LAN trust level
+add_list firewall.@zone[-1].device='wg_bond'
 
 # --- Zone: guest (dual-stack — IPv6 for Yggdrasil services) ---
 add firewall zone
@@ -698,10 +951,83 @@ set firewall.@zone[-1].masq='1'
 set firewall.@zone[-1].mtu_fix='1'
 add_list firewall.@zone[-1].network='vps_gateway'
 
-# --- Forwarding: guest → vps_gateway (active once heartbeat enables interface) ---
+# --- Forwarding: guest → vps_gateway (active once heartbeat enables interface).
+#     MUST stay the FIRST src=guest forwarding: parahub-mullvad and the
+#     reconcile below retarget the first src=guest match to mullvad_local. ---
 add firewall forwarding
 set firewall.@forwarding[-1].src='guest'
 set firewall.@forwarding[-1].dest='vps_gateway'
+
+# --- Zone: transit (bat0.30 + raw bat0). The mesh key is public by design,
+#     so everything on this L2 is untrusted: input only for reachability
+#     probes and yggdrasil peering; masq NATs this node's private/guest
+#     traffic to its transit IP when riding a mesh gateway. Raw bat0 is
+#     listed as a device so untagged mesh frames answer to the same REJECT
+#     policy. ---
+add firewall zone
+set firewall.@zone[-1].name='transit'
+set firewall.@zone[-1].input='REJECT'
+set firewall.@zone[-1].output='ACCEPT'
+set firewall.@zone[-1].forward='REJECT'
+set firewall.@zone[-1].masq='1'
+set firewall.@zone[-1].mtu_fix='1'
+add_list firewall.@zone[-1].network='transit'
+add_list firewall.@zone[-1].device='bat0'
+
+# --- Forwardings: lan/guest → transit (mesh-fallback egress on a WAN-less
+#     node, NATed to the transit IP by zone masq — replaces the old dynamic
+#     guest→br-private rule gw-check used to inject), and transit →
+#     vps_gateway (riders' traffic leaves through this gateway's VPN; MUST
+#     stay the FIRST src=transit forwarding — parahub-mullvad and the
+#     reconcile below retarget the first src=transit match). ---
+add firewall forwarding
+set firewall.@forwarding[-1].src='transit'
+set firewall.@forwarding[-1].dest='vps_gateway'
+
+add firewall forwarding
+set firewall.@forwarding[-1].src='lan'
+set firewall.@forwarding[-1].dest='transit'
+
+add firewall forwarding
+set firewall.@forwarding[-1].src='guest'
+set firewall.@forwarding[-1].dest='transit'
+
+# --- Transit input rules: ping (gateway reachability probes), ICMPv6
+#     neighbour discovery (link-local resolution for yggdrasil peering),
+#     yggdrasil multicast discovery + fixed listener port 9001 ---
+add firewall rule
+set firewall.@rule[-1].name='Transit ping'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].icmp_type='echo-request'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='Transit ICMPv6 ND'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].family='ipv6'
+add_list firewall.@rule[-1].icmp_type='neighbour-solicitation'
+add_list firewall.@rule[-1].icmp_type='neighbour-advertisement'
+add_list firewall.@rule[-1].icmp_type='destination-unreachable'
+add_list firewall.@rule[-1].icmp_type='packet-too-big'
+add_list firewall.@rule[-1].icmp_type='time-exceeded'
+add_list firewall.@rule[-1].icmp_type='bad-header'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='Transit ygg peering'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='tcpudp'
+set firewall.@rule[-1].dest_port='9001'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='Transit bond WG'
+set firewall.@rule[-1].src='transit'
+set firewall.@rule[-1].proto='udp'
+set firewall.@rule[-1].dest_port='51830'
+set firewall.@rule[-1].target='ACCEPT'
 
 # --- Rule: guest DHCP (allow guests to get IP) ---
 add firewall rule
@@ -885,6 +1211,15 @@ MULLVAD_FW
             fi
             _fidx=$((_fidx + 1))
         done
+        # Same retarget for the riders' VPN egress (first src=transit match)
+        _fidx=0
+        while uci -q get "firewall.@forwarding[$_fidx]" >/dev/null 2>&1; do
+            if [ "$(uci -q get firewall.@forwarding[$_fidx].src)" = "transit" ]; then
+                uci set "firewall.@forwarding[$_fidx].dest=mullvad_local"
+                break
+            fi
+            _fidx=$((_fidx + 1))
+        done
         uci -q set network.vps_gateway.auto='0'
         uci commit network
 
@@ -1057,38 +1392,47 @@ if [ "$ROLE" != "bee" ]; then
     /etc/init.d/https-dns-proxy start 2>/dev/null || true
 fi
 
-# Route the parahub.io apex to Yggdrasil (all roles: platform traffic stays
+# Route the island apex to Yggdrasil (all roles: platform traffic stays
 # in-network — ygg-listener device identification, portal zero-rating,
 # no-internet operation). dnsmasq >=2.86 answers only the configured family
-# locally and FORWARDS the other one, so the previous bare
-# address=/parahub.io/<v6> leaked the public A record upstream and dual-stack
-# clients preferred IPv4 (RFC 6724 label rules), landing on the shaped VPN
-# path with no ygg headers — /free showed off-mesh and device bind could
-# never work (ph48 fix). The triple below: host-record pins the apex AAAA,
-# local= makes parahub.io authoritative (A -> NODATA, never forwarded),
-# server=/*.parahub.io/# punches subdomains (git/video/wx/...) back to the
-# standard upstreams — the ygg listener serves only the apex vhost, so
-# subdomains must keep resolving publicly.
+# locally and FORWARDS the other one, so a bare address=/<apex>/<v6> leaked
+# the public A record upstream and dual-stack clients preferred IPv4
+# (RFC 6724 label rules), landing on the shaped VPN path with no ygg headers
+# — /free showed off-mesh and device bind could never work (ph48 fix). The
+# triple below: host-record pins the apex AAAA, local= makes the apex
+# authoritative (A -> NODATA, never forwarded), server=/*.<apex>/# punches
+# subdomains (git/video/wx/...) back to the standard upstreams — the ygg
+# listener serves only the apex vhost, so subdomains must keep resolving
+# publicly.
 # Strip any previous copy first: this script re-runs on every OTA and
 # dnsmasq.conf is a preserved conffile, so a bare append accumulates
-# duplicate lines release after release. Every appended comment line starts
-# with '# parahub.io' to stay strippable by one pattern.
+# duplicate lines release after release. The strip is by domain-agnostic
+# sentinels, so firmware built for one island cleanly removes the block a
+# DIFFERENT island's firmware wrote (a literal-domain strip would leave the
+# old island's records behind forever). Skipped entirely (strip still runs)
+# when the island has no Yggdrasil backend.
 if [ -f /etc/dnsmasq.conf ]; then
+    sed -i '/^# parahub-apex-begin/,/^# parahub-apex-end/d' /etc/dnsmasq.conf
+    # Legacy strip — keep FOREVER: blocks written by pre-sentinel firmware
+    # (<= ph52) carry only the '# parahub.io' comment prefix and these exact
+    # directives, no sentinels.
     grep -v -e '^address=/parahub\.io/' -e '^host-record=parahub\.io,' \
         -e '^local=/parahub\.io/' -e '^server=/\*\.parahub\.io/' \
         -e '^# parahub\.io' \
         /etc/dnsmasq.conf > /tmp/dnsmasq.conf.new || true
     mv /tmp/dnsmasq.conf.new /etc/dnsmasq.conf
 fi
-cat >> /etc/dnsmasq.conf <<'DNSMASQ_EOF'
-# parahub.io apex -> Yggdrasil AAAA-only (mesh-internal): host-record + local=
-# parahub.io is never forwarded (dnsmasq >=2.86 forwards the missing family, so
-# parahub.io A leaked upstream and dual-stack clients preferred public IPv4);
-# parahub.io subdomains (git/video/wx/...) punch back to standard upstreams.
-host-record=parahub.io,<YGG_ADDR_MAIN>
-local=/parahub.io/
-server=/*.parahub.io/#
+if [ -n "$HOME_YGG" ]; then
+    cat >> /etc/dnsmasq.conf <<DNSMASQ_EOF
+# parahub-apex-begin (island apex -> Yggdrasil, managed by uci-defaults; do not edit)
+# apex AAAA-only via host-record + local= (never forwarded — dnsmasq >=2.86
+# would forward the missing family); subdomains punch back to upstreams.
+host-record=${HOME_DOMAIN},${HOME_YGG}
+local=/${HOME_DOMAIN}/
+server=/*.${HOME_DOMAIN}/#
+# parahub-apex-end
 DNSMASQ_EOF
+fi
 
 # ============================================================================
 # 10. SYSTEM SETTINGS
@@ -1103,9 +1447,10 @@ set system.@system[0].conloglevel='7'
 set system.@system[0].cronloglevel='9'
 SYS_EOF
 
-# NTP: use parahub-ng via Yggdrasil as primary server (available even without WAN)
+# NTP: use the island backend via Yggdrasil as primary server (available even
+# without WAN); public pool as fallback / HTTPS-only islands.
 uci -q delete system.ntp.server
-uci add_list system.ntp.server='<YGG_ADDR_MAIN>'
+[ -n "$HOME_YGG" ] && uci add_list system.ntp.server="$HOME_YGG"
 uci add_list system.ntp.server='0.openwrt.pool.ntp.org'
 uci add_list system.ntp.server='1.openwrt.pool.ntp.org'
 uci add_list system.ntp.server='2.openwrt.pool.ntp.org'
@@ -1122,10 +1467,27 @@ if [ ! -f /etc/yggdrasil.conf ]; then
     yggdrasil -genconf | sed 's/IfName: .*/IfName: ygg0/' > /etc/yggdrasil.conf
 fi
 
-# Bumblebee: VPS peers for direct internet connectivity
-# Bee: no VPS peers — auto-discovers bumblebees via multicast on bat0/br-private
+# Pin the multicast listener port. Bee↔bumblebee discovery runs over the
+# transit zone (REJECT by default), so the link-local TCP listener must sit
+# on a known port — the 'Transit ygg peering' rule allows 9001 (the beacon's
+# UDP port) for both protocols. genconf omits Port entirely (= ephemeral);
+# idempotent across OTA since the conf is preserved.
+grep -q '^ *Port:' /etc/yggdrasil.conf || \
+    sed -i 's/^\( *\)Listen: true$/\1Listen: true\n\1Port: 9001/' /etc/yggdrasil.conf
+
+# Bumblebee: island's static peers for direct internet connectivity
+# Bee: no static peers — auto-discovers bumblebees via multicast on bat0/br-private
+# The Peers line is rewritten wholesale on every run (not just when empty):
+# yggdrasil.conf is preserved across OTA for the node keys, so flashing
+# another island's firmware must still land the node on ITS peers, and a
+# peer-set change ships with a plain OTA. Hand-added peers revert — like any
+# customization not persisted to keys/live-UCI/a marker.
 if [ "$ROLE" != "bee" ]; then
-    sed -i 's|Peers: \[\]|Peers: ["tls://<NUREMBERG_VPS_IP>:443", "tls://<MADRID_VPS_IP>:443"]|' /etc/yggdrasil.conf
+    PEERS_JSON=""
+    for peer in $YGG_PEERS; do
+        PEERS_JSON="${PEERS_JSON}${PEERS_JSON:+, }\"${peer}\""
+    done
+    sed -i "s|^\( *\)Peers:.*|\1Peers: [${PEERS_JSON}]|" /etc/yggdrasil.conf
 fi
 
 # UCI network interface for yggdrasil TUN
@@ -1296,35 +1658,44 @@ uci set network.status_anycast.ipaddr='10.255.255.1'
 uci set network.status_anycast.netmask='255.255.255.255'
 uci commit network
 
-# Friendly URL http://node.parahub.net/ — deliberately NOT under parahub.io:
-# the platform serves HSTS `includeSubDomains; preload`, so every browser
-# that has ever visited it force-upgrades any *.parahub.io to https, and the
-# guest zone rejects :443 — the name could never open (ph46 shipped that
-# way, dead on arrival). parahub.net must never serve includeSubDomains
-# HSTS nor enter the preload list.
+# Friendly URL http://STATUS_DOMAIN/ — deliberately NOT under the platform
+# apex: the platform serves HSTS `includeSubDomains; preload`, so every
+# browser that has ever visited it force-upgrades any apex subdomain to
+# https, and the guest zone rejects :443 — the name could never open (ph46
+# shipped as node.parahub.io, dead on arrival). The status domain must never
+# serve includeSubDomains HSTS nor enter the preload list.
 #
 # Split-horizon, correct for every client class:
 #   - local dnsmasq A = GUEST_IP (bumblebee) — the connected-subnet address
 #     survives client-side VPNs that only exempt the local LAN; bees answer
 #     with the anycast (they have no guest IP, lo serves their own page)
-#   - public DNS A = 10.255.255.1 (Namecheap) — reaches DoH / VPN-DNS
-#     clients that never ask our dnsmasq
-# server=/node.parahub.net/ marks the domain local-only: AAAA gets an
+#   - public DNS A = 10.255.255.1 (island operator's zone) — reaches DoH /
+#     VPN-DNS clients that never ask our dnsmasq
+# server=/STATUS_DOMAIN/ marks the domain local-only: AAAA gets an
 # authoritative NODATA (verified on 25.12.5) instead of leaking upstream —
 # deterministic offline, and dual-stack clients settle on the A record.
-# del_list first = idempotent across OTA; the node.parahub.io deletions
-# clean up ph46 leftovers.
 if [ "$ROLE" != "bee" ]; then
     NODE_NAME_IP="${GUEST_IP}"
 else
     NODE_NAME_IP="10.255.255.1"
 fi
-uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.io/${GUEST_IP}"
-uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.io/::"
-uci -q del_list dhcp.@dnsmasq[0].address="/node.parahub.net/${NODE_NAME_IP}"
-uci add_list dhcp.@dnsmasq[0].address="/node.parahub.net/${NODE_NAME_IP}"
-uci -q del_list dhcp.@dnsmasq[0].server="/node.parahub.net/"
-uci add_list dhcp.@dnsmasq[0].server="/node.parahub.net/"
+# Domain-agnostic cleanup before adding: the domain comes from island.conf,
+# so strip whatever a previous firmware applied — its domain is recorded in
+# /etc/parahub/status_domain (preserved across OTA). The node.parahub.io /
+# node.parahub.net literals clean up pre-island firmware (<= ph52, kept no
+# record) — keep them forever. Deleting the current domain too keeps the
+# add_list idempotent.
+PREV_STATUS_DOMAIN=$(cat /etc/parahub/status_domain 2>/dev/null)
+for dom in "$PREV_STATUS_DOMAIN" "$STATUS_DOMAIN" node.parahub.io node.parahub.net; do
+    [ -n "$dom" ] || continue
+    for ip in "$GUEST_IP" 10.255.255.1 ::; do
+        uci -q del_list dhcp.@dnsmasq[0].address="/${dom}/${ip}"
+    done
+    uci -q del_list dhcp.@dnsmasq[0].server="/${dom}/"
+done
+uci add_list dhcp.@dnsmasq[0].address="/${STATUS_DOMAIN}/${NODE_NAME_IP}"
+uci add_list dhcp.@dnsmasq[0].server="/${STATUS_DOMAIN}/"
+echo "$STATUS_DOMAIN" > /etc/parahub/status_domain
 uci commit dhcp
 
 # ============================================================================
@@ -1336,6 +1707,13 @@ chmod +x /usr/bin/parahub-autoupdate
 chmod +x /usr/bin/parahub-gw-check
 chmod +x /usr/bin/parahub-vps-setup
 chmod +x /usr/bin/parahub-ygg-acl
+chmod +x /usr/bin/parahub-bond
+
+# Same-owner bond replay at boot (bumblebee; the script self-gates on role)
+chmod +x /etc/init.d/parahub-bond
+if [ "$ROLE" != "bee" ]; then
+    /etc/init.d/parahub-bond enable
+fi
 
 # Cron: heartbeat every 5 min, gateway health check every 2 min, OTA nightly
 # Declarative write — prevents duplicates accumulating across OTA updates
@@ -1357,7 +1735,7 @@ logger -t parahub-mesh "Role: ${ROLE}"
 logger -t parahub-mesh "Private: ${PRIVATE_SSID} @ ${PRIV_IP}/24"
 
 if [ "$ROLE" = "bee" ]; then
-    logger -t parahub-mesh "parahub.io/free: bridged to private (no guest isolation)"
+    logger -t parahub-mesh "${PUBLIC_SSID}: guest VLAN relay to the elected gateway"
     logger -t parahub-mesh "bat0 gw_mode: client (uses Bumblebee as gateway)"
 else
     logger -t parahub-mesh "Guest: ${PUBLIC_SSID} @ ${GUEST_IP}/24"

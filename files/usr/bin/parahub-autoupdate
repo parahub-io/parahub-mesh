@@ -4,10 +4,17 @@
 # Runs nightly via cron. Lock file prevents concurrent runs.
 
 LOCK="/tmp/parahub-autoupdate.lock"
-MANIFEST_YGG="http://[<YGG_ADDR_MAIN>]/firmware/manifest.json"
-MANIFEST_PUBLIC="https://parahub.io/firmware/manifest.json"
-FIRMWARE_YGG="http://[<YGG_ADDR_MAIN>]/firmware"
-FIRMWARE_PUBLIC="https://parahub.io/firmware"
+
+# Island identity (written by build.sh from island.conf; defaults = the
+# parahub.io island). Empty HOME_YGG = HTTPS-only island, skip the ygg path.
+[ -f /etc/parahub/home ] && . /etc/parahub/home
+HOME_DOMAIN="${HOME_DOMAIN:-parahub.io}"
+HOME_YGG="${HOME_YGG-<YGG_ADDR_MAIN>}"
+
+MANIFEST_YGG="http://[${HOME_YGG}]/firmware/manifest.json"
+MANIFEST_PUBLIC="https://${HOME_DOMAIN}/firmware/manifest.json"
+FIRMWARE_YGG="http://[${HOME_YGG}]/firmware"
+FIRMWARE_PUBLIC="https://${HOME_DOMAIN}/firmware"
 
 # Lock — exit if already running
 if [ -f "$LOCK" ]; then
@@ -44,6 +51,9 @@ else
     YGG_RETRY_DELAY=60
 fi
 
+# HTTPS-only island: no ygg endpoint to retry against, go straight to public
+[ -n "$HOME_YGG" ] || YGG_RETRIES=0
+
 # Random delay to spread update load across nodes (0-5 min)
 sleep $((RANDOM % 300))
 
@@ -51,7 +61,7 @@ sleep $((RANDOM % 300))
 MANIFEST=""
 attempt=1
 while [ "$attempt" -le "$YGG_RETRIES" ]; do
-    if ping6 -c 1 -W 3 <YGG_ADDR_MAIN> >/dev/null 2>&1; then
+    if ping6 -c 1 -W 3 "$HOME_YGG" >/dev/null 2>&1; then
         MANIFEST=$(curl -s -m 30 "$MANIFEST_YGG" 2>/dev/null)
         BASE_URL="$FIRMWARE_YGG"
     fi
@@ -96,23 +106,33 @@ fi
 
 logger -t parahub-update "Update available: ${CURRENT_VERSION} → ${NEW_VERSION}"
 
-# Download firmware
+# Download firmware, up to 3 attempts. A single attempt is not enough: in
+# the 03:00 window bumblebee neighbors reboot into their own upgrades, and a
+# mesh-riding download can come back truncated — SHA256 catches the corrupt
+# file, so failed attempts retry after letting the path settle (00EB stayed
+# a release behind for a day on one corrupted transfer, 2026-08-14). -f
+# keeps HTTP error bodies from being written as firmware.
 FIRMWARE_PATH="/tmp/firmware.bin"
-rm -f "$FIRMWARE_PATH"
-
-curl -s -m 600 -o "$FIRMWARE_PATH" "${BASE_URL}/${SYSUPGRADE_FILE}" 2>/dev/null
-
-if [ ! -f "$FIRMWARE_PATH" ]; then
-    logger -t parahub-update "Download failed: ${SYSUPGRADE_FILE}"
-    exit 1
-fi
-
-# Verify SHA256
-ACTUAL_SHA256=$(sha256sum "$FIRMWARE_PATH" | cut -d' ' -f1)
-
-if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-    logger -t parahub-update "SHA256 mismatch! Expected: ${EXPECTED_SHA256}, Got: ${ACTUAL_SHA256}"
+DL_OK=0
+for attempt in 1 2 3; do
     rm -f "$FIRMWARE_PATH"
+    curl -sf -m 600 -o "$FIRMWARE_PATH" "${BASE_URL}/${SYSUPGRADE_FILE}" 2>/dev/null
+    if [ -f "$FIRMWARE_PATH" ]; then
+        ACTUAL_SHA256=$(sha256sum "$FIRMWARE_PATH" | cut -d' ' -f1)
+        if [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ]; then
+            DL_OK=1
+            break
+        fi
+        logger -t parahub-update "SHA256 mismatch (attempt ${attempt}/3): expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+    else
+        logger -t parahub-update "Download failed (attempt ${attempt}/3): ${SYSUPGRADE_FILE}"
+    fi
+    [ "$attempt" -lt 3 ] && sleep 60
+done
+
+if [ "$DL_OK" != "1" ]; then
+    rm -f "$FIRMWARE_PATH"
+    logger -t parahub-update "Giving up after 3 download attempts"
     exit 1
 fi
 
