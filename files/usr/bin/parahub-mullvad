@@ -68,6 +68,61 @@ find_zone_index() {
     return 1
 }
 
+# Public key of the node's Mullvad tunnel. The UCI private key is what the
+# interface runs on (a hand-configured node may have no key files); the key
+# file is the fallback, and also names a key a failed setup left registered.
+current_pubkey() {
+    local priv
+    priv=$(uci -q get network.mullvad_local.private_key) || priv=""
+    if [ -n "$priv" ]; then
+        echo "$priv" | wg pubkey 2>/dev/null || true
+    elif [ -s "$PARAHUB_DIR/wg_public.key" ]; then
+        cat "$PARAHUB_DIR/wg_public.key"
+    fi
+}
+
+# Register a WireGuard public key on the account. Prints Mullvad's answer:
+# "<ipv4>/32,<ipv6>/128" on success, an error text otherwise.
+mullvad_register() {
+    curl -s --max-time 15 -X POST https://api.mullvad.net/wg/ \
+        --data-urlencode "account=$1" \
+        --data-urlencode "pubkey=$2" || true
+}
+
+# Revoke one key from the account. An account holds at most 5 keys and a key
+# nobody revokes keeps its slot for good, so every key this script stops
+# using is revoked here. Best effort: a failure warns on stderr and returns 0,
+# the caller carries on. A key that is not on the account is a no-op.
+mullvad_revoke() {
+    local account="$1" pubkey="$2" token list id code
+    [ -n "$account" ] && [ -n "$pubkey" ] || return 0
+    token=$(curl -s --max-time 15 -X POST https://api.mullvad.net/auth/v1/token \
+        -H 'Content-Type: application/json' \
+        -d "{\"account_number\":\"${account}\"}" | jsonfilter -e '@.access_token' 2>/dev/null) || token=""
+    if [ -z "$token" ]; then
+        echo "Warning: could not sign in to Mullvad, key $pubkey not revoked" >&2
+        return 0
+    fi
+    list=$(curl -s --max-time 15 -H "Authorization: Bearer $token" \
+        https://api.mullvad.net/accounts/v1/devices) || list=""
+    case "$list" in
+        \[*) ;;
+        *)
+            echo "Warning: could not list Mullvad keys, key $pubkey not revoked" >&2
+            return 0
+            ;;
+    esac
+    id=$(echo "$list" | jsonfilter -e "@[@.pubkey='${pubkey}'].id" 2>/dev/null) || id=""
+    [ -n "$id" ] || return 0
+    code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -X DELETE \
+        -H "Authorization: Bearer $token" \
+        "https://api.mullvad.net/accounts/v1/devices/${id}") || code=""
+    case "$code" in
+        200|204) echo "Revoked key $pubkey at Mullvad." ;;
+        *) echo "Warning: Mullvad did not revoke key $pubkey (HTTP ${code:-none})" >&2 ;;
+    esac
+}
+
 # ============================================================================
 # setup <account_key> [country_code]
 # ============================================================================
@@ -93,8 +148,8 @@ cmd_setup() {
         echo "Auto-detecting country from WAN IP..."
         COUNTRY=$(curl -s --max-time 5 https://ipinfo.io/country 2>/dev/null | tr 'A-Z' 'a-z')
         if [ -z "$COUNTRY" ] || [ ${#COUNTRY} -ne 2 ]; then
-            echo "Error: Could not detect country."
-            echo "Specify manually: parahub-mullvad setup $ACCOUNT <country>"
+            echo "Error: Could not detect country." >&2
+            echo "Specify manually: parahub-mullvad setup <account_key> <country>" >&2
             exit 1
         fi
         echo "Detected: $COUNTRY"
@@ -102,39 +157,18 @@ cmd_setup() {
 
     COUNTRY=$(echo "$COUNTRY" | tr 'A-Z' 'a-z')
 
-    # --- Step 1: Generate WireGuard keys ---
-    echo "Generating WireGuard keys..."
-    umask 077
-    wg genkey > "$PARAHUB_DIR/wg_private.key"
-    wg pubkey < "$PARAHUB_DIR/wg_private.key" > "$PARAHUB_DIR/wg_public.key"
-
-    PRIVKEY=$(cat "$PARAHUB_DIR/wg_private.key")
-    PUBKEY=$(cat "$PARAHUB_DIR/wg_public.key")
-
-    # --- Step 2: Register with Mullvad API ---
-    echo "Registering key with Mullvad..."
-    RESULT=$(curl -s --max-time 15 -X POST https://api.mullvad.net/wg/ \
-        --data-urlencode "account=$ACCOUNT" \
-        --data-urlencode "pubkey=$PUBKEY")
-
-    if echo "$RESULT" | grep -q "^[0-9]"; then
-        MULLVAD_IPV4=$(echo "$RESULT" | cut -d',' -f1)
-        echo "Mullvad IP: $MULLVAD_IPV4"
-    else
-        echo "Error from Mullvad: $RESULT"
-        exit 1
-    fi
-
-    # --- Step 3: Find server in target country ---
+    # --- Step 1: Find server in target country ---
+    # Before the key is registered: a country without a server must not leave
+    # a registered key behind.
     echo "Finding Mullvad server in '$COUNTRY'..."
     curl -s --max-time 15 https://api.mullvad.net/www/relays/wireguard/ | \
         tr '{' '\n' | \
         grep "\"country_code\":\"${COUNTRY}\"" | \
         grep '"active":true' | \
-        head -1 > /tmp/mullvad_relay.tmp
+        head -1 > /tmp/mullvad_relay.tmp || true
 
     if [ ! -s /tmp/mullvad_relay.tmp ]; then
-        echo "Error: No active WireGuard server for country '$COUNTRY'"
+        echo "Error: No active WireGuard server for country '$COUNTRY'" >&2
         rm -f /tmp/mullvad_relay.tmp
         exit 1
     fi
@@ -145,6 +179,44 @@ cmd_setup() {
     rm -f /tmp/mullvad_relay.tmp
 
     echo "Server: $SERVER_HOST ($SERVER_IP)"
+
+    # The key this node used before (a re-setup), and the account it is on
+    local OLD_PUBKEY OLD_ACCOUNT=""
+    OLD_PUBKEY=$(current_pubkey)
+    if [ -f "$ACCOUNT_FILE" ]; then
+        OLD_ACCOUNT=$(sed -n 's/^MULLVAD_ACCOUNT=//p' "$ACCOUNT_FILE")
+    fi
+    OLD_ACCOUNT="${OLD_ACCOUNT:-$ACCOUNT}"
+
+    # --- Step 2: Generate WireGuard keys ---
+    echo "Generating WireGuard keys..."
+    umask 077
+    wg genkey > "$PARAHUB_DIR/wg_private.key"
+    wg pubkey < "$PARAHUB_DIR/wg_private.key" > "$PARAHUB_DIR/wg_public.key"
+
+    PRIVKEY=$(cat "$PARAHUB_DIR/wg_private.key")
+    PUBKEY=$(cat "$PARAHUB_DIR/wg_public.key")
+
+    # --- Step 3: Register with Mullvad API ---
+    # The old key stays live until the new one is in. Only a full account
+    # makes it go first: its slot is the one the new key needs.
+    echo "Registering key with Mullvad..."
+    RESULT=$(mullvad_register "$ACCOUNT" "$PUBKEY")
+    if echo "$RESULT" | grep -q KEY_LIMIT_REACHED && [ -n "$OLD_PUBKEY" ]; then
+        mullvad_revoke "$OLD_ACCOUNT" "$OLD_PUBKEY"
+        OLD_PUBKEY=""
+        RESULT=$(mullvad_register "$ACCOUNT" "$PUBKEY")
+    fi
+
+    if echo "$RESULT" | grep -q "^[0-9]"; then
+        MULLVAD_IPV4=$(echo "$RESULT" | cut -d',' -f1)
+        echo "Mullvad IP: $MULLVAD_IPV4"
+    else
+        echo "Error from Mullvad: $RESULT" >&2
+        exit 1
+    fi
+
+    mullvad_revoke "$OLD_ACCOUNT" "$OLD_PUBKEY"
 
     # --- Step 4: Clean previous config ---
     uci -q delete network.mullvad_local 2>/dev/null || true
@@ -221,6 +293,9 @@ ACCT_EOF
     # Reload firewall (non-destructive — applies new zone/forwarding without flushing)
     fw4 reload 2>/dev/null || /etc/init.d/firewall reload
 
+    # Drop the now-unreachable VPS unbound primary from the resolver chain
+    rebuild_dns_chain
+
     echo ""
     echo "Done! Guest traffic now routes directly through Mullvad."
     echo "Server: $SERVER_HOST ($COUNTRY)"
@@ -258,6 +333,33 @@ cmd_status() {
 }
 
 # ============================================================================
+# DNS chain rebuild (ph59)
+# ============================================================================
+
+rebuild_dns_chain() {
+    # Rebuild the general resolver order for the node's VPN mode while keeping
+    # every domain-scoped entry (/canary/, /status-domain/). Mirrors
+    # uci-defaults §9: strict-order, VPS unbound 10.99.0.1 primary on the VPS
+    # path; DoH-only when local Mullvad is on (vps_gateway is down by design
+    # there — a dead strict-order primary adds a timeout to every uncached
+    # lookup). Marker file presence decides, so call this only AFTER the
+    # account file is written (setup) / removed (remove).
+    local keep entry
+    keep=$(uci -q get dhcp.@dnsmasq[0].server | tr ' ' '\n' | grep '/')
+    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
+    if [ ! -f "$ACCOUNT_FILE" ]; then
+        uci add_list dhcp.@dnsmasq[0].server='10.99.0.1'
+    fi
+    for entry in $keep; do
+        uci add_list dhcp.@dnsmasq[0].server="$entry"
+    done
+    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5053'
+    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5054'
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+# ============================================================================
 # remove
 # ============================================================================
 
@@ -268,6 +370,9 @@ cmd_remove() {
     fi
 
     echo "Removing local Mullvad, reverting to VPS gateway..."
+
+    # Give the key's slot back to the account (read before the config goes)
+    mullvad_revoke "$(sed -n 's/^MULLVAD_ACCOUNT=//p' "$ACCOUNT_FILE")" "$(current_pubkey)"
 
     # Remove WireGuard interface
     uci -q delete network.mullvad_local 2>/dev/null || true
@@ -302,6 +407,9 @@ cmd_remove() {
     sleep 1
     ifup vps_gateway 2>/dev/null
     fw4 reload 2>/dev/null || /etc/init.d/firewall reload
+
+    # Restore the VPS unbound primary now that vps_gateway is back
+    rebuild_dns_chain
 
     echo "Done! Guest traffic now routes through VPS gateway."
 }

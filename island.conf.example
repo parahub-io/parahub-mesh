@@ -43,6 +43,14 @@ MESH_KEY="ndIPclyqSn9LaCki"
 FREE_SSID="parahub.io/free"
 PRIVATE_SSID="Parahub"
 
+# Country the island's radios operate in (ISO 3166-1 alpha-2). It selects the
+# regulatory domain — which channels may be used, DFS rules, per-channel power
+# limits — and is advertised to clients in beacons (802.11d). Transmit power
+# stays capped at 20 dBm whatever the country allows: antenna gain is not
+# accounted for. Empty or 00 leaves the kernel's world domain. One value per
+# island: a node carried across a border needs an island.conf of its own country.
+WIFI_COUNTRY="PT"
+
 # There is deliberately NO private WiFi password here: it is per-node/
 # per-owner runtime state (shown and changed via the platform UI), not
 # island identity.

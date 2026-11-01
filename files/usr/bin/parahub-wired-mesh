@@ -1,0 +1,142 @@
+#!/bin/sh
+# Wired mesh, one port at a time: a chosen LAN port becomes a batman-adv
+# hardif (bat0 over Ethernet - two nodes on one switch), the other LAN ports
+# stay bridge ports of br-private for the owner's own machines. The change is
+# applied with `network reload`, never a restart (a restart breaks ygg0
+# inbound and kills the SSH session that asked, PK/mesh-firmware-system.md
+# § Operational Hazards), detached so the caller gets its answer first.
+#
+# The chosen ports live in /etc/parahub/wired_mesh_ports (on the sysupgrade
+# keep-list); 99-parahub-mesh re-applies them whenever it regenerates the
+# network config. The pre-ph73 all-ports marker wired_mesh_enabled is read
+# once and migrated.
+#
+# Usage: parahub-wired-mesh status          JSON: {"enabled":bool,"ports":[{name,mesh,link}]}
+#        parahub-wired-mesh on <port>       make <port> a mesh hardif
+#        parahub-wired-mesh off [<port>]    back to a bridge port (all mesh ports without <port>)
+
+PORTS_FILE=/etc/parahub/wired_mesh_ports
+LEGACY=/etc/parahub/wired_mesh_enabled
+
+# Same parser as 99-parahub-mesh § 4: one WAN device, accumulated LAN list
+lan_ports() {
+    local map port role lan=""
+    map=$(cat /etc/parahub/port_map 2>/dev/null || echo "eth0:lan eth1:wan")
+    if [ "$map" = "dsa" ]; then
+        echo "lan1 lan2 lan3 lan4"
+        return
+    fi
+    for m in $map; do
+        port="${m%%:*}"; role="${m##*:}"
+        [ "$role" = "lan" ] && lan="${lan:+$lan }$port"
+    done
+    [ -z "$lan" ] && ! echo "$map" | grep -q "eth0:wan" && lan="eth0"
+    echo "$lan"
+}
+
+# UCI interface sections whose proto is batadv_hardif and whose device is $1
+sections_for() {
+    local s
+    for s in $(uci show network 2>/dev/null | sed -n "s/^network\.\([^.]*\)\.proto='batadv_hardif'$/\1/p"); do
+        [ "$(uci -q get "network.$s.device")" = "$1" ] && echo "$s"
+    done
+}
+
+is_mesh() { [ -n "$(sections_for "$1")" ]; }
+
+has_port() {
+    local p
+    for p in $(lan_ports); do [ "$p" = "$1" ] && return 0; done
+    return 1
+}
+
+mesh_ports() {
+    local p
+    for p in $(lan_ports); do is_mesh "$p" && echo "$p"; done
+}
+
+save_ports() {
+    local list
+    list=$(mesh_ports | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$list" ]; then
+        echo "$list" > "$PORTS_FILE"
+    else
+        rm -f "$PORTS_FILE"
+    fi
+    rm -f "$LEGACY"
+}
+
+# Detached: the SSH session that asked gets its reply before the reload. The
+# reload rebuilds br-private and drops the runtime-enslaved bond tunnels;
+# replaying the node's own bond config puts them back without waiting for
+# the next heartbeat.
+apply_reload() {
+    ( ( sleep 1; /etc/init.d/network reload; sleep 20
+        [ -x /usr/bin/parahub-bond ] && /usr/bin/parahub-bond boot
+        logger -t parahub-wired-mesh "Applied: mesh ports [$(cat "$PORTS_FILE" 2>/dev/null)]" ) \
+      </dev/null >/dev/null 2>&1 & )
+}
+
+status() {
+    local p sep="" link
+    printf '{"enabled":%s,"ports":[' "$([ -n "$(mesh_ports)" ] && echo true || echo false)"
+    for p in $(lan_ports); do
+        link=$(cat "/sys/class/net/$p/carrier" 2>/dev/null || echo 0)
+        printf '%s{"name":"%s","mesh":%s,"link":%s}' "$sep" "$p" \
+            "$(is_mesh "$p" && echo true || echo false)" "$([ "$link" = 1 ] && echo true || echo false)"
+        sep=","
+    done
+    printf ']}\n'
+}
+
+case "$1" in
+    status)
+        status
+        ;;
+    on)
+        port="$2"
+        has_port "$port" || { echo "No such LAN port: ${port:-?} (have: $(lan_ports | tr '\n' ' '))" >&2; exit 2; }
+        if is_mesh "$port"; then
+            save_ports
+            exit 0
+        fi
+        uci -q del_list network.private_dev.ports="$port"
+        s="bat0_hardif_$(echo "$port" | tr -c 'a-zA-Z0-9\n' '_')"
+        uci set "network.$s=interface"
+        uci set "network.$s.proto=batadv_hardif"
+        uci set "network.$s.master=bat0"
+        uci set "network.$s.device=$port"
+        uci commit network
+        save_ports
+        logger -t parahub-wired-mesh "Port $port becomes a mesh hardif (reload in 1 s)"
+        apply_reload
+        ;;
+    off)
+        if [ -n "$2" ]; then
+            has_port "$2" || { echo "No such LAN port: $2" >&2; exit 2; }
+            targets="$2"
+        else
+            targets=$(mesh_ports)
+        fi
+        changed=""
+        for port in $targets; do
+            for s in $(sections_for "$port"); do
+                uci -q delete "network.$s"
+                changed=1
+            done
+            uci -q get network.private_dev.ports | tr ' ' '\n' | grep -qx "$port" || \
+                { uci add_list network.private_dev.ports="$port"; changed=1; }
+        done
+        [ -n "$changed" ] && uci commit network
+        save_ports
+        if [ -n "$changed" ]; then
+            logger -t parahub-wired-mesh "Port(s) $(echo $targets) back to br-private (reload in 1 s)"
+            apply_reload
+        fi
+        ;;
+    *)
+        echo "Usage: $0 status | on <port> | off [<port>]" >&2
+        exit 1
+        ;;
+esac
+exit 0

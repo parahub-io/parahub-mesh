@@ -24,7 +24,8 @@ GW_STATE=$(cat /tmp/mesh_gw_state 2>/dev/null)
 TERMINATOR=0
 [ "$ROLE" = "bumblebee" ] && [ "$(uci -q get dhcp.guest.ignore)" != "1" ] && TERMINATOR=1
 VPN=none
-HS_BEST=$(wg show all latest-handshakes 2>/dev/null | awk 'BEGIN{b=0}{if($3>b)b=$3}END{print b}')
+# VPN tunnels only: wg_bond (same-owner bond) handshakes say nothing about the guest exit
+HS_BEST=$(wg show all latest-handshakes 2>/dev/null | awk 'BEGIN{b=0}($1=="vps_gateway"||$1=="mullvad_local"){if($3>b)b=$3}END{print b}')
 if [ -n "$HS_BEST" ] && [ "$HS_BEST" -gt 0 ] 2>/dev/null; then
     HS_AGE=$(( $(date +%s) - HS_BEST ))
     if [ "$HS_AGE" -ge 0 ] && [ "$HS_AGE" -lt 300 ]; then

@@ -23,9 +23,19 @@ TRANSIT_DEV="bat0.30"
 CURRENT_STATE=$(cat "$STATE_FILE" 2>/dev/null || echo "unknown")
 
 # ---- Check WireGuard health ----
+# Only the VPN tunnels count: they are the sole guest exits. Since ph55 the
+# node also runs wg_bond, a private same-owner tunnel whose allowed-ips cover
+# just the peer's bond /32. Letting its handshake in made a VPS-dead node pass
+# as healthy, and once routed table 100 into it, which black-holed every guest
+# packet ("Required key not available"; 5F6D after the 2026-10-06 power
+# cut).
+vpn_handshakes() {
+    wg show all latest-handshakes 2>/dev/null | awk '$1 == "vps_gateway" || $1 == "mullvad_local"'
+}
+
 WG_OK=0
 if command -v wg >/dev/null 2>&1; then
-    LAST_HS=$(wg show all latest-handshakes 2>/dev/null | awk '{print $NF}' | sort -rn | head -1)
+    LAST_HS=$(vpn_handshakes | awk '{print $NF}' | sort -rn | head -1)
     if [ -n "$LAST_HS" ] && [ "$LAST_HS" -gt 0 ] 2>/dev/null; then
         NOW=$(date +%s)
         AGE=$((NOW - LAST_HS))
@@ -54,7 +64,19 @@ fi
 # bumblebee is an uncapped bee. Asserted every fallback tick, removed in
 # server/isolated.
 ensure_host_cap() {
-    tc qdisc show dev bat0 2>/dev/null | grep -q '^qdisc htb' && return
+    # Presence check covers both halves, not just the root qdisc: a cap built
+    # before bat0.30 existed (or by pre-ph58 firmware) is missing the bond
+    # exemption and the transit-side ingress mirror, and would otherwise never
+    # be rebuilt while the node stays in fallback. Match on the fw classifier
+    # being there at all, NOT on its handle — the ramips tc build prints every
+    # fw handle as 0x5 (cosmetic; the kernel matches the real mark), so a
+    # `handle 0x30` grep would rebuild the cap on every tick there.
+    if tc qdisc show dev bat0 2>/dev/null | grep -q '^qdisc htb' \
+       && tc filter show dev bat0 parent 1: 2>/dev/null | grep -q ' fw ' \
+       && { [ ! -d /sys/class/net/bat0.30 ] \
+            || tc qdisc show dev bat0.30 2>/dev/null | grep -q ingress; }; then
+        return
+    fi
     /usr/bin/parahub-speed-control init_host
     logger -t parahub-gw "Mesh fallback: host budget cap applied on bat0"
 }
@@ -63,6 +85,36 @@ drop_host_cap() {
     tc qdisc show dev bat0 2>/dev/null | grep -q '^qdisc htb' || return
     /usr/bin/parahub-speed-control stop_host
     logger -t parahub-gw "Left mesh fallback: host budget cap removed"
+}
+
+# ---- DoH proxy watchdog (ph59) ----
+# dnsmasq runs no-resolv with the https-dns-proxy instances as its only
+# general upstreams, so a dead proxy set means every LAN/guest client loses
+# DNS while the node itself still looks alive (heartbeat rides IP literals).
+# The known killer is a power-cut cold boot: the proxy's DoH bootstrap needs
+# a WAN that is not up yet, procd's respawn budget runs out, and nothing ever
+# starts it again (incident 2026-08-24 — weather station mute for 2 days). Restart the service whenever fewer instances run than uci
+# configures. Callers only invoke this from states that have an uplink
+# (server / mesh_fallback) — without one the bootstrap would just fail again.
+# Rate-limited: each start triggers an fw4 reload via
+# procd_set_config_changed, so don't flap it on consecutive ticks while a
+# genuinely broken upstream keeps the proxy from staying up.
+DOH_KICK_FILE="/tmp/parahub-doh-kick"
+
+check_doh_proxy() {
+    [ -x /etc/init.d/https-dns-proxy ] || return 0
+    /etc/init.d/https-dns-proxy enabled 2>/dev/null || return 0
+    local want run now last
+    want=$(uci -q show https-dns-proxy | grep -c '=https-dns-proxy$')
+    [ "$want" -gt 0 ] 2>/dev/null || return 0
+    run=$(ps w 2>/dev/null | grep -c '[h]ttps-dns-proxy -r')
+    [ "$run" -lt "$want" ] || return 0
+    now=$(date +%s)
+    last=$(cat "$DOH_KICK_FILE" 2>/dev/null || echo 0)
+    [ $((now - last)) -ge 600 ] || return 0
+    echo "$now" > "$DOH_KICK_FILE"
+    logger -t parahub-gw "DoH proxy: $run/$want instances running, restarting https-dns-proxy"
+    /etc/init.d/https-dns-proxy restart 2>/dev/null
 }
 
 # ---- Cleanup mesh fallback routing ----
@@ -80,18 +132,34 @@ cleanup_mesh_fallback() {
     rm -f "$GW_IP_FILE"
 }
 
+# ---- Guest egress default (server state) ----
+# Table 100 is the guest egress table, so in server state its default must be
+# a VPN tunnel. Leaving mesh fallback removes the fallback default, and netifd
+# does not re-add its own (the fallback's 'ip route replace' overwrote it).
+# Asserted on every server tick, so any other clobber heals within one tick
+# too. Repairs only a missing or non-VPN default, never swapping one live VPN
+# for the other.
+ensure_guest_default() {
+    local cur active
+    # Filter on the first field instead of trusting a "default" selector: an
+    # ip build that ignores it lists the whole table, and the first line of
+    # that is a connected VPN route - a missing default would read as healthy.
+    cur=$(ip -4 route show table 100 2>/dev/null | awk '$1 == "default" {for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+    case "$cur" in vps_gateway|mullvad_local) return ;; esac
+    active=$(vpn_handshakes | sort -k3 -rn | awk 'NR==1{print $1}')
+    [ -n "$active" ] || return
+    ip route replace default dev "$active" table 100
+    logger -t parahub-gw "table 100 default ${cur:-missing} → $active (guest egress must ride a VPN)"
+}
+
 # ---- STATE 1: WireGuard active → server mode ----
 if [ "$WG_OK" = "1" ]; then
     # Clean up mesh fallback if was active
     if [ "$CURRENT_STATE" = "mesh_fallback" ]; then
         cleanup_mesh_fallback
-        # cleanup_mesh_fallback removed the mesh-fallback default; restore the
-        # active WG's default in table 100 (netifd added it at ifup but the
-        # earlier 'ip route replace' during fallback overwrote it).
-        ACTIVE_WG=$(wg show all latest-handshakes 2>/dev/null | sort -k3 -rn | awk 'NR==1{print $1}')
-        [ -n "$ACTIVE_WG" ] && ip route replace default dev "$ACTIVE_WG" table 100
-        logger -t parahub-gw "WireGuard restored, removed mesh fallback (table 100 → $ACTIVE_WG)"
+        logger -t parahub-gw "WireGuard restored, removed mesh fallback"
     fi
+    ensure_guest_default
 
     # batman-adv's gateway DHCP redirect is NOT VLAN-aware: every gw_mode=client
     # node unicast-redirects DHCP — including guest (bat0.10) DISCOVERs — to the
@@ -131,6 +199,7 @@ if [ "$WG_OK" = "1" ]; then
     ip addr replace "$ANYCAST_GW/32" dev "$TRANSIT_DEV" 2>/dev/null
 
     drop_host_cap
+    check_doh_proxy
     echo "server" > "$STATE_FILE"
     exit 0
 fi
@@ -161,23 +230,39 @@ if [ -z "$GW_MAC" ]; then
     exit 0
 fi
 
-# ---- STATE 2: Derive gateway transit IP from MAC and set up fallback ----
-# MAC octets 4,5 → transit host part: 172.30.{octet4_dec}.{octet5_dec}, with
-# the same 0/255 remap of octet 4 the subnet generation applies (uci-defaults
-# §2), so the derivation matches the address the gateway actually configured.
-O4=$(echo "$GW_MAC" | awk -F: '{printf "%d", "0x"$4}')
-O5=$(echo "$GW_MAC" | awk -F: '{printf "%d", "0x"$5}')
-[ "$O4" -eq 0 ] && O4=1
-[ "$O4" -eq 255 ] && O4=254
-GW_IP="172.30.${O4}.${O5}"
+# ---- STATE 2: Find the gateway's transit IP and set up fallback ----
+# batctl gwl names the gateway by its mesh (radio) MAC. Its transit address
+# was derived from the node identity (NODE_MAC, uci-defaults § 2), which on
+# some models shares nothing with the radio MACs (GL-AXT1800: a random
+# 02: identity), so arithmetic on the radio MAC lands on nobody. Ask batman
+# instead: the gateway announces its bat0 MAC as a translation-table client
+# of that originator on VID 30, and DAT holds the 172.30.x address that MAC
+# answered ARP for (its WireGuard/bond traffic keeps the entry fresh).
+GW_IP=""
+GW_BAT0=$(batctl tg 2>/dev/null | awk -v o="$GW_MAC" '
+    $1 == "*" && $3 == "30" { for (i = 4; i <= NF; i++) if ($i == o) { print $2; exit } }')
+if [ -n "$GW_BAT0" ]; then
+    GW_IP=$(batctl dc 2>/dev/null | awk -v m="$GW_BAT0" '
+        $1 == "*" && $3 == m && $4 == "30" && $2 ~ /^172\.30\./ { print $2; exit }')
+fi
+# Fallback: MAC octets 4,5 → 172.30.{octet4_dec}.{octet5_dec}, with the same
+# 0/255 remap of octet 4 the subnet generation applies — right wherever the
+# identity and the radio MACs share those octets (GL-MT6000, AP3000, AX53U).
+if [ -z "$GW_IP" ]; then
+    O4=$(echo "$GW_MAC" | awk -F: '{printf "%d", "0x"$4}')
+    O5=$(echo "$GW_MAC" | awk -F: '{printf "%d", "0x"$5}')
+    [ "$O4" -eq 0 ] && O4=1
+    [ "$O4" -eq 255 ] && O4=254
+    GW_IP="172.30.${O4}.${O5}"
+fi
 
 # Directly connected via the flat transit /16 — no host route needed
 if ! ping -c 1 -W 2 "$GW_IP" >/dev/null 2>&1; then
-    # MAC-derived IP failed — try anycast gateway (handles mismatched NODE_MAC)
+    # Per-gateway IP failed — try the anycast gateway
     ip route replace "$ANYCAST_GW/32" dev "$TRANSIT_DEV" 2>/dev/null
     if ping -c 1 -W 2 "$ANYCAST_GW" >/dev/null 2>&1; then
         GW_IP="$ANYCAST_GW"
-        logger -t parahub-gw "MAC-derived IP unreachable, using anycast gateway $ANYCAST_GW"
+        logger -t parahub-gw "Gateway transit IP $GW_IP unreachable, using anycast gateway $ANYCAST_GW"
     else
         ip route del "$ANYCAST_GW/32" dev "$TRANSIT_DEV" 2>/dev/null
         if [ "$CURRENT_STATE" = "mesh_fallback" ]; then
@@ -212,10 +297,15 @@ ip route replace default via "$GW_IP" dev "$TRANSIT_DEV" metric 500
 ensure_host_cap
 
 if [ "$CURRENT_STATE" != "mesh_fallback" ] || [ "$OLD_GW" != "$GW_IP" ]; then
-    # Restart DoH proxy — it may have stopped when WAN was down.
+    # Restart DoH proxy — it may have stopped when WAN was down, and its
+    # connections may ride the old uplink. Stamp the watchdog's rate-limit
+    # file so check_doh_proxy doesn't double-restart on this same tick.
+    date +%s > "$DOH_KICK_FILE"
     /etc/init.d/https-dns-proxy restart 2>/dev/null
 
     logger -t parahub-gw "Mesh fallback active via gateway $GW_IP (MAC $GW_MAC)"
+else
+    check_doh_proxy
 fi
 
 echo "mesh_fallback" > "$STATE_FILE"

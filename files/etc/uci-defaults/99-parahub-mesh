@@ -20,6 +20,7 @@ HOME_DOMAIN="${HOME_DOMAIN:-parahub.io}"
 HOME_YGG="${HOME_YGG-<YGG_ADDR_MAIN>}"
 YGG_PEERS="${YGG_PEERS-tls://<NUREMBERG_VPS_IP>:443 tls://<MADRID_VPS_IP>:443}"
 STATUS_DOMAIN="${STATUS_DOMAIN:-node.parahub.net}"
+WIFI_COUNTRY="${WIFI_COUNTRY-PT}"
 
 # ============================================================================
 # 0. SYSUPGRADE KEEP-LIST SYNC
@@ -110,6 +111,29 @@ derive_guest() {
     GUEST_IP="10.${_g1}.${_g2}.1"
 }
 
+# IoT net = 10.I1.I2.0/24 from MAC octets 6,4 — a third pair beside private
+# (4,5) and guest (5,6). It is local to the node (bridged only over the
+# owner's own bond), so it only has to dodge this node's other addresses:
+# the same second-octet remaps as the others, then the third octet steps off
+# the mesh gateway anycast /24 and the node's private and guest /24s.
+# Args: <mac> <private O1> <private O2> <guest O1> <guest O2>. Sets
+# IOT_SUBNET (network address, no /24) and IOT_IP.
+derive_iot() {
+    _i1=$(echo "$1" | awk -F: '{printf "%d", "0x"$6}')
+    _i2=$(echo "$1" | awk -F: '{printf "%d", "0x"$4}')
+    [ "$_i1" -eq 0 ] && _i1=3
+    [ "$_i1" -eq 255 ] && _i1=252
+    [ "$_i1" -eq 99 ] && _i1=97
+    while :; do
+        if [ "$_i1" -eq 250 ] && [ "$_i2" -eq 250 ]; then _i2=$(( (_i2 + 1) % 256 )); continue; fi
+        if [ "$_i1" -eq "${2:--1}" ] && [ "$_i2" -eq "${3:--1}" ]; then _i2=$(( (_i2 + 1) % 256 )); continue; fi
+        if [ "$_i1" -eq "${4:--1}" ] && [ "$_i2" -eq "${5:--1}" ]; then _i2=$(( (_i2 + 1) % 256 )); continue; fi
+        break
+    done
+    IOT_SUBNET="10.${_i1}.${_i2}.0"
+    IOT_IP="10.${_i1}.${_i2}.1"
+}
+
 # ============================================================================
 # 1. IDENTITY GENERATION
 # ============================================================================
@@ -118,10 +142,31 @@ PRIVATE_SSID="${PRIVATE_SSID:-Parahub}"
 MESH_ID="${MESH_ID:-${HOME_DOMAIN}/mesh}"
 PUBLIC_SSID="${FREE_SSID:-${HOME_DOMAIN}/free}"
 
+# Read /etc/parahub/keys as data, never as shell. The file holds owner-set
+# values verbatim - the private SSID and WiFi key, rewritten below from live
+# UCI on every run. Sourced with ".", an apostrophe or a parenthesis in one of
+# them is a syntax error that makes the calling script exit on the spot, and
+# "word command" or ";" runs the rest as root. Lines are KEY=value with the
+# value taken to the end of the line; only upper-case identifiers are
+# accepted and the shell's own variables are never overwritten. The same
+# loader lives in parahub-heartbeat - keep the two identical.
+load_keys() {
+    local line k v
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        k="${line%%=*}"
+        [ "$k" != "$line" ] || continue
+        case "$k" in ''|[0-9]*|*[!A-Z0-9_]*) continue ;; esac
+        case "$k" in PATH|IFS|ENV|HOME|PWD|OLDPWD|PS1|PS2|PS4) continue ;; esac
+        v="${line#*=}"
+        eval "$k=\$v"
+    done < /etc/parahub/keys
+}
+
 if [ -f /etc/parahub/keys ] && grep -q "^NODE_MAC=" /etc/parahub/keys; then
     # OTA update — /etc/parahub/keys preserved by sysupgrade.conf
     # Load existing identity to keep hostname/MAC stable across firmware updates
-    . /etc/parahub/keys
+    load_keys
     BASE_MAC="$NODE_MAC"
     NODE_SUFFIX=$(echo "$BASE_MAC" | awk -F: '{print toupper($5$6)}')
     HOSTNAME="Parahub-${NODE_SUFFIX}"
@@ -207,10 +252,43 @@ else
     derive_guest "$BASE_MAC" "$PRIV_O1" "$PRIV_O2"
 fi
 
+# IoT network identity (bumblebee). Live UCI is the source of truth, as for
+# the private AP: the wireless rebuild below deletes every wifi-iface, so the
+# running SSID, key and on/off state are captured first. A node that never had
+# the section starts with it OFF and a random key: nothing extra goes on air
+# until the owner turns it on from /iot. The subnet is kept in keys once
+# derived so a later change to the derivation never renumbers a running node.
+if [ "$ROLE" != "bee" ]; then
+    IOT_SUBNET="${IOT_SUBNET%/24}"
+    if [ -n "$IOT_SUBNET" ]; then
+        IOT_IP="${IOT_SUBNET%0}1"
+    else
+        derive_iot "$BASE_MAC" \
+            "$(echo "$PRIV_SUBNET" | cut -d. -f2)" "$(echo "$PRIV_SUBNET" | cut -d. -f3)" \
+            "$(echo "$GUEST_SUBNET" | cut -d. -f2)" "$(echo "$GUEST_SUBNET" | cut -d. -f3)"
+    fi
+    LIVE_IOT_SSID=$(uci -q get wireless.iot_2g.ssid)
+    LIVE_IOT_KEY=$(uci -q get wireless.iot_2g.key)
+    [ -n "$LIVE_IOT_SSID" ] && IOT_SSID="$LIVE_IOT_SSID"
+    [ -n "$LIVE_IOT_KEY" ] && IOT_WIFI_KEY="$LIVE_IOT_KEY"
+    if [ -n "$LIVE_IOT_SSID" ]; then
+        IOT_DISABLED=$(uci -q get wireless.iot_2g.disabled)
+        IOT_DISABLED="${IOT_DISABLED:-0}"
+    else
+        IOT_DISABLED=1
+    fi
+    if [ -z "$IOT_SSID" ]; then
+        IOT_SSID="${PRIVATE_SSID}-IoT"
+        [ "${#IOT_SSID}" -le 32 ] || IOT_SSID="IoT-${NODE_SUFFIX}"
+    fi
+    IOT_WIFI_KEY="${IOT_WIFI_KEY:-$(head -c 128 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 12)}"
+fi
+
 # Transit (node-uplink) address on the neutral-transport VLAN bat0.30: one
 # flat 172.30.0.0/16 island-wide, host part = the private subnet's two MAC
 # octets (with its 0/255 remap), so nodes are directly adjacent — no host
-# routes — and a gateway's transit IP is derivable from its mesh MAC. The
+# routes — and parahub-gw-check can find a gateway's transit IP through
+# batman's translation table and DAT (MAC arithmetic only as a fallback). The
 # remapped second octet is never 0 or 255, so the host part can never be
 # the /16 network or broadcast address.
 TRANSIT_IP="172.30.$(echo "$PRIV_SUBNET" | cut -d. -f2).$(echo "$PRIV_SUBNET" | cut -d. -f3)"
@@ -235,6 +313,14 @@ MESH_KEY="${MESH_KEY:-ndIPclyqSn9LaCki}"
 # rotating every night; generate a fresh one only on a first flash.
 ROOT_PASSWORD="${ROOT_PASSWORD:-$(head -c 128 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16)}"
 
+# bat0's own MAC. batman-adv gives the soft interface a random address on
+# every boot; the island's ARP and DAT caches then point at the old one for
+# minutes (a rebooted hub = 20 min without IPv4 on the transit VLAN for
+# every spoke: no WireGuard bond, no DHCP master). Locally administered
+# 0a: + the identity's five lower octets: unique per node, never equal to a
+# radio or port MAC (vendor OUIs do not start with 0a).
+BAT0_MAC="0a:$(echo "$BASE_MAC" | cut -d: -f2-)"
+
 mkdir -p /etc/parahub
 cat > /etc/parahub/keys <<KEYS_EOF
 # Parahub Mesh Node Keys — Generated at first boot
@@ -249,6 +335,13 @@ GUEST_SUBNET=${GUEST_SUBNET}/24
 NODE_MAC=${BASE_MAC}
 ROOT_PASSWORD=${ROOT_PASSWORD}
 KEYS_EOF
+if [ "$ROLE" != "bee" ]; then
+    cat >> /etc/parahub/keys <<IOT_KEYS_EOF
+IOT_SSID=${IOT_SSID}
+IOT_WIFI_KEY=${IOT_WIFI_KEY}
+IOT_SUBNET=${IOT_SUBNET}/24
+IOT_KEYS_EOF
+fi
 chmod 600 /etc/parahub/keys
 
 # Set root password (secures SSH + LuCI)
@@ -298,6 +391,47 @@ else
     [ -z "$WAN_DEV" ] && [ "$LAN_PORTS" != "eth1" ] && WAN_DEV="eth1"
 fi
 
+# --- LAN ports: bridge ports of br-private, except the ones the owner made
+# wired-mesh hardifs (/etc/parahub/wired_mesh_ports, on the keep-list; the
+# pre-ph73 all-ports marker wired_mesh_enabled is migrated once). Mirrors
+# /usr/bin/parahub-wired-mesh so the choice survives this regeneration. Any
+# hardif section an earlier run or the old toggle left for a LAN port is
+# dropped first, so a port is never both a bridge port and a hardif. ---
+attach_lan_ports() {
+    local mesh="" port s dev
+    if [ -f /etc/parahub/wired_mesh_ports ]; then
+        mesh=$(cat /etc/parahub/wired_mesh_ports)
+    elif [ -f /etc/parahub/wired_mesh_enabled ]; then
+        mesh="$LAN_PORTS"
+        echo "$mesh" > /etc/parahub/wired_mesh_ports
+        rm -f /etc/parahub/wired_mesh_enabled
+    fi
+    # Only sections bound to a LAN port: the wireless mesh hardifs
+    # (bat0_hardif_mesh0/1) carry no device option - the radio attaches to
+    # them through wireless.mesh_*.network - and must stay.
+    for s in $(uci show network 2>/dev/null | sed -n "s/^network\.\([^.]*\)\.proto='batadv_hardif'$/\1/p"); do
+        dev=$(uci -q get "network.$s.device")
+        [ -n "$dev" ] || continue
+        case " $LAN_PORTS " in
+            *" $dev "*) uci -q delete "network.$s" ;;
+        esac
+    done
+    for port in $LAN_PORTS; do
+        case " $mesh " in
+            *" $port "*)
+                s="bat0_hardif_$(echo "$port" | tr -c 'a-zA-Z0-9\n' '_')"
+                uci set "network.$s=interface"
+                uci set "network.$s.proto=batadv_hardif"
+                uci set "network.$s.master=bat0"
+                uci set "network.$s.device=$port"
+                ;;
+            *)
+                uci add_list network.private_dev.ports="$port"
+                ;;
+        esac
+    done
+}
+
 # Delete default OpenWrt br-lan/lan (conflicts with our br-private)
 uci -q delete network.lan 2>/dev/null || true
 # Find and delete br-lan device
@@ -337,6 +471,7 @@ set network.loopback.netmask='255.0.0.0'
 set network.bat0_dev=device
 set network.bat0_dev.name='bat0'
 set network.bat0_dev.mtu='1610'
+set network.bat0_dev.macaddr='${BAT0_MAC}'
 
 set network.bat0=interface
 set network.bat0.proto='batadv'
@@ -417,24 +552,8 @@ set network.wan.device='${WAN_DEV}'
 set network.wan.proto='dhcp'
 NET_EOF
 
-    # Attach LAN ethernet: normally as bridge ports of br-private, but if wired
-    # mesh was enabled (marker preserved across OTA via sysupgrade.conf), attach
-    # them as batman-adv hardifs instead — mirrors the iot wired-mesh-toggle so
-    # the choice survives the config regeneration on OTA.
-    if [ -f /etc/parahub/wired_mesh_enabled ]; then
-        WM_IDX=0
-        for port in $LAN_PORTS; do
-            uci set network.bat0_hardif_eth${WM_IDX}=interface
-            uci set network.bat0_hardif_eth${WM_IDX}.proto='batadv_hardif'
-            uci set network.bat0_hardif_eth${WM_IDX}.master='bat0'
-            uci set network.bat0_hardif_eth${WM_IDX}.device="$port"
-            WM_IDX=$((WM_IDX + 1))
-        done
-    else
-        for port in $LAN_PORTS; do
-            uci add_list network.private_dev.ports="$port"
-        done
-    fi
+    # Attach LAN ethernet (bridge ports, or wired-mesh hardifs for the chosen ports)
+    attach_lan_ports
 
 else
     # --- Bumblebee: full network (gw_mode starts as client, promoted to server by gw-check when Mullvad is up) ---
@@ -454,6 +573,7 @@ set network.loopback.netmask='255.0.0.0'
 set network.bat0_dev=device
 set network.bat0_dev.name='bat0'
 set network.bat0_dev.mtu='1610'
+set network.bat0_dev.macaddr='${BAT0_MAC}'
 
 set network.bat0=interface
 set network.bat0.proto='batadv'
@@ -531,6 +651,22 @@ set network.guest.proto='static'
 set network.guest.ipaddr='${GUEST_IP}'
 set network.guest.netmask='255.255.255.0'
 
+# --- IoT bridge (IoT AP + the owner's bond tunnels): the owner's appliances,
+#     on their own L2 and subnet. Brought up even with no port, so the bond
+#     can enslave its tunnel and the hub serves leases to a peer's appliances
+#     whatever this node's own AP state. IPv4 only: no RA, no ygg prefix. ---
+set network.iot_dev=device
+set network.iot_dev.type='bridge'
+set network.iot_dev.name='br-iot'
+set network.iot_dev.bridge_empty='1'
+delete network.iot_dev.ports
+
+set network.iot=interface
+set network.iot.device='br-iot'
+set network.iot.proto='static'
+set network.iot.ipaddr='${IOT_IP}'
+set network.iot.netmask='255.255.255.0'
+
 # --- wan (DHCP, create if missing) ---
 set network.wan=interface
 set network.wan.device='${WAN_DEV}'
@@ -578,24 +714,35 @@ set network.@route[-1].target='172.30.0.0/16'
 set network.@route[-1].table='100'
 NET_EOF
 
-    # Attach LAN ethernet: normally as bridge ports of br-private, but if wired
-    # mesh was enabled (marker preserved across OTA via sysupgrade.conf), attach
-    # them as batman-adv hardifs instead — mirrors the iot wired-mesh-toggle so
-    # the choice survives the config regeneration on OTA.
-    if [ -f /etc/parahub/wired_mesh_enabled ]; then
-        WM_IDX=0
-        for port in $LAN_PORTS; do
-            uci set network.bat0_hardif_eth${WM_IDX}=interface
-            uci set network.bat0_hardif_eth${WM_IDX}.proto='batadv_hardif'
-            uci set network.bat0_hardif_eth${WM_IDX}.master='bat0'
-            uci set network.bat0_hardif_eth${WM_IDX}.device="$port"
-            WM_IDX=$((WM_IDX + 1))
-        done
-    else
-        for port in $LAN_PORTS; do
-            uci add_list network.private_dev.ports="$port"
-        done
-    fi
+    # Attach LAN ethernet (bridge ports, or wired-mesh hardifs for the chosen ports)
+    attach_lan_ports
+fi
+
+# --- WAN MAC distinct from the LAN ports'. Some boards give the WAN port the
+#     LAN ports' address (ASUS RT-AX53U: every DSA port inherits the conduit's
+#     MAC, and br-private takes it from its ports). A spoke whose WAN sits on a
+#     switch behind its bond hub is then one MAC in two places for the hub -
+#     the switch port and the bond tunnel that carries br-private - and the
+#     hub, learning it on the tunnel port in turn, sends the bond's own
+#     WireGuard packets for that WAN into the bond itself. Locally administered
+#     06: + the identity's five lower octets (0a: is bat0, 02: the random
+#     identities, 6x: the mac80211-derived radios). uci-defaults run before
+#     netifd, so the kernel addresses read here are still the hardware ones.
+#     The section is only ever set, never removed: a hand-made one with the
+#     same name is overwritten in place. ---
+WAN_HW_MAC=""
+[ -n "$WAN_DEV" ] && WAN_HW_MAC=$(cat "/sys/class/net/${WAN_DEV}/address" 2>/dev/null)
+if [ -n "$WAN_HW_MAC" ]; then
+    for port in $LAN_PORTS; do
+        [ "$port" = "$WAN_DEV" ] && continue
+        [ "$(cat "/sys/class/net/${port}/address" 2>/dev/null)" = "$WAN_HW_MAC" ] || continue
+        WAN_MAC="06:$(echo "$BASE_MAC" | cut -d: -f2-)"
+        uci set network.wan_dev=device
+        uci set network.wan_dev.name="$WAN_DEV"
+        uci set network.wan_dev.macaddr="$WAN_MAC"
+        logger -t parahub-mesh "WAN ${WAN_DEV} shares the LAN MAC ${WAN_HW_MAC}: set to ${WAN_MAC}"
+        break
+    done
 fi
 
 uci commit network
@@ -660,9 +807,35 @@ fi
 while uci -q delete wireless.@wifi-iface[0]; do :; done
 
 # Enable radios and set fixed channels (all nodes must share same channel for mesh peering)
+# Regulatory domain from the island's country: allowed channels, DFS rules and
+# the country advertised to clients (802.11d); the wifi scripts apply it
+# (iw reg set) before the interfaces start. Transmit power stays capped at
+# 20 dBm, the world domain's ceiling, even where the country allows more:
+# OpenWrt holds conducted power to the country's EIRP limit and ignores
+# antenna gain, so raising it would put the antenna's gain on top of a ceiling
+# that already counts it. The kernel lowers it further on channels whose own
+# limit is below 20 dBm.
 for radio in $RADIOS; do
     uci -q delete "wireless.${radio}.disabled" 2>/dev/null || true
+    uci set "wireless.${radio}.txpower=20"
+    if [ -n "$WIFI_COUNTRY" ] && [ "$WIFI_COUNTRY" != "00" ]; then
+        uci set "wireless.${radio}.country=${WIFI_COUNTRY}"
+    else
+        uci -q delete "wireless.${radio}.country" 2>/dev/null || true
+    fi
 done
+
+# Per-model radio facts (written by build.sh). A fixed outdoor unit keeps its
+# 5 GHz radio off: in the EU 5150-5350 MHz is not for fixed outdoor
+# installations. Its wifi-iface sections are still written below, so the
+# private SSID/key keep their usual home for the platform and the next OTA.
+OUTDOOR=0
+TXPOWER_2G=20
+[ -f /etc/parahub/radio ] && . /etc/parahub/radio
+[ "$SINGLE_BAND_5G" = "true" ] || uci set "wireless.${RADIO_2G}.txpower=${TXPOWER_2G}"
+if [ "$OUTDOOR" = "1" ] && [ "$DUAL_BAND" = "true" ]; then
+    uci set "wireless.${RADIO_5G}.disabled=1"
+fi
 
 # Fixed channels — all mesh nodes must be on the same channel per band
 # 2.4GHz: channel 1 (DFS-free, least congested of 1/6/11)
@@ -692,12 +865,13 @@ set wireless.mesh_2g.key='${MESH_KEY}'
 set wireless.mesh_2g.network='bat0_hardif_mesh0'
 WIFI_2G_MESH
 
-    # parahub.io/free is OPEN (no encryption) — workaround for OpenWrt 25.12.x
-    # OWE bug. OWE config makes hostapd add_iface fail at boot on filogic +
-    # qualcommax + ramips, killing the entire 2.4GHz radio (incl. private SSID).
-    # TODO: revert encryption='owe' once upstream fixes it (incident 2026-05-06,
-    # ph29). Verify via test build: encryption='owe' → hostapd phy0-ap0 ENABLED
-    # in logread, iwinfo phy0-ap0 shows real channel (not 0/unknown).
+    # parahub.io/free is OPEN (no encryption) by owner decision (2026-10-31).
+    # OWE itself works since ph77 (full wpad-openssl; the earlier wpad-mesh
+    # variant had no OWE and its add_iface failure poisoned the whole 2.4 GHz
+    # phy), but OWE-only would drop clients without OWE (Android < 10,
+    # iOS < 13) from a public network, and OWE transition mode is broken in
+    # the 25.12.6 wifi-scripts (both BSSes get one bssid). Flip to 'owe' only
+    # together with a working transition layout - see PK § Public AP.
     if [ "$ROLE" = "bee" ]; then
         # Bee: parahub.io/free on the guest VLAN (bat0.10) — rides the mesh to a
         # bumblebee's guest network (VPN + isolation), NOT the private bridge
@@ -747,7 +921,7 @@ set wireless.private_5g.encryption='sae-mixed'
 set wireless.private_5g.network='private'
 set wireless.private_5g.ieee80211r='1'
 set wireless.private_5g.ft_over_ds='0'
-set wireless.private_5g.ft_psk_generate_local='1'
+set wireless.private_5g.ft_psk_generate_local='0'
 set wireless.private_5g.mobility_domain='0a01'
 set wireless.private_5g.ieee80211k='1'
 set wireless.private_5g.ieee80211v='1'
@@ -762,7 +936,7 @@ set wireless.private_2g.encryption='sae-mixed'
 set wireless.private_2g.network='private'
 set wireless.private_2g.ieee80211r='1'
 set wireless.private_2g.ft_over_ds='0'
-set wireless.private_2g.ft_psk_generate_local='1'
+set wireless.private_2g.ft_psk_generate_local='0'
 set wireless.private_2g.mobility_domain='0a01'
 set wireless.private_2g.ieee80211k='1'
 set wireless.private_2g.ieee80211v='1'
@@ -776,6 +950,56 @@ WIFI_2G_PRIV
     uci set "wireless.private_2g.ssid=${PRIVATE_SSID}"
     uci set "wireless.private_2g.key=${PRIVATE_KEY}"
 fi
+
+# --- IoT AP (bumblebee, 2.4 GHz only: appliances' radios are 2.4 GHz) ---
+# Built for the widest client compatibility, not for roaming: WPA2-PSK with
+# management-frame protection off and no 802.11r/k/v. Adapters in air
+# conditioners and similar appliances are reported to drop off networks that
+# advertise WPA3 transition or fast transition; a stationary appliance gains
+# nothing from either, and a random 12-character key keeps WPA2 out of reach.
+# Clients may talk to each other (one owner's devices commonly call each
+# other directly); the firewall keeps them off the private LAN and the node.
+if [ "$ROLE" != "bee" ] && [ -n "$RADIO_2G" ] && [ "$SINGLE_BAND_5G" != "true" ]; then
+    uci batch <<-WIFI_2G_IOT
+set wireless.iot_2g=wifi-iface
+set wireless.iot_2g.device='${RADIO_2G}'
+set wireless.iot_2g.mode='ap'
+set wireless.iot_2g.encryption='psk2+ccmp'
+set wireless.iot_2g.ieee80211w='0'
+set wireless.iot_2g.network='iot'
+set wireless.iot_2g.disabled='${IOT_DISABLED}'
+WIFI_2G_IOT
+    uci set "wireless.iot_2g.ssid=${IOT_SSID}"
+    uci set "wireless.iot_2g.key=${IOT_WIFI_KEY}"
+fi
+
+# --- Mesh interfaces keep one MAC whatever APs are on air ---
+# The wifi scripts number a radio's interfaces as they bring them up, access
+# points first, and derive each MAC from that number; an interface with an
+# explicit macaddr keeps it and takes no number. Left to the counter, a mesh
+# interface moved to a new address whenever an AP on its radio was switched on
+# or off, and the node's batman originator moved with it: peers kept sending
+# to the old originator until it timed out, ~200 s with no unicast to the node
+# (switching the IoT AP on blacked a hub's island out for 3.5 min). Pinned to
+# the number after every AP section its radio carries, enabled or not, the
+# mesh keeps one address; the APs, numbered first, never reach it.
+for mesh in mesh_2g mesh_5g; do
+    radio=$(uci -q get "wireless.${mesh}.device") || continue
+    phy=$(iwinfo nl80211 phyname "$radio" 2>/dev/null)
+    [ -n "$phy" ] || continue
+    aps=0
+    for sec in $(uci show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+        [ "$(uci -q get "wireless.${sec}.device")" = "$radio" ] && \
+            [ "$(uci -q get "wireless.${sec}.mode")" = "ap" ] && aps=$((aps + 1))
+    done
+    mac=$(ucode /usr/share/hostap/wdev.uc "$phy" get_macaddr id="$aps" \
+        num_global="$(uci -q get "wireless.${radio}.num_global_macaddr")" mbssid=0 \
+        macaddr_base="$(uci -q get "wireless.${radio}.macaddr_base")" 2>/dev/null)
+    case "$mac" in
+        ??:??:??:??:??:??) uci set "wireless.${mesh}.macaddr=${mac}" ;;
+        *) logger -t parahub-mesh "Mesh MAC of ${mesh} left to the counter (${phy}: no address)" ;;
+    esac
+done
 
 uci commit wireless
 
@@ -1029,6 +1253,21 @@ set firewall.@rule[-1].proto='udp'
 set firewall.@rule[-1].dest_port='51830'
 set firewall.@rule[-1].target='ACCEPT'
 
+# --- Rule: the same bond over the house LAN (ph75). Two of the owner's nodes
+#     whose WANs share one LAN carry their tunnel over the cable, endpoint =
+#     the peer's WAN address (parahub-bond, lan_ip). WireGuard answers nothing
+#     unauthenticated; private sources only all the same. ---
+add firewall rule
+set firewall.@rule[-1].name='WAN bond WG'
+set firewall.@rule[-1].src='wan'
+set firewall.@rule[-1].proto='udp'
+set firewall.@rule[-1].dest_port='51830'
+set firewall.@rule[-1].family='ipv4'
+add_list firewall.@rule[-1].src_ip='10.0.0.0/8'
+add_list firewall.@rule[-1].src_ip='172.16.0.0/12'
+add_list firewall.@rule[-1].src_ip='192.168.0.0/16'
+set firewall.@rule[-1].target='ACCEPT'
+
 # --- Rule: guest DHCP (allow guests to get IP) ---
 add firewall rule
 set firewall.@rule[-1].name='Guest DHCP'
@@ -1169,6 +1408,70 @@ set firewall.@rule[-1].proto='icmp'
 set firewall.@rule[-1].icmp_type='echo-request'
 set firewall.@rule[-1].target='ACCEPT'
 
+# --- Zone: iot (the owner's appliances). Internet straight out the WAN like
+#     the private LAN (these are the owner's own devices, not anonymous
+#     guests), or over transit on a WAN-less node. The private LAN reaches
+#     them; they never reach the private LAN, guests, Yggdrasil or the node
+#     itself beyond DHCP, DNS and ping. ---
+add firewall zone
+set firewall.@zone[-1].name='iot'
+set firewall.@zone[-1].input='REJECT'
+set firewall.@zone[-1].output='ACCEPT'
+set firewall.@zone[-1].forward='REJECT'
+add_list firewall.@zone[-1].network='iot'
+
+add firewall forwarding
+set firewall.@forwarding[-1].src='iot'
+set firewall.@forwarding[-1].dest='wan'
+
+add firewall forwarding
+set firewall.@forwarding[-1].src='iot'
+set firewall.@forwarding[-1].dest='transit'
+
+add firewall forwarding
+set firewall.@forwarding[-1].src='lan'
+set firewall.@forwarding[-1].dest='iot'
+
+# --- The internet, not the networks next to the node: the WAN side is
+#     often the upstream router's LAN, where the owner's own machines may sit
+#     (verified: an appliance reached the upstream router at 192.168.1.1
+#     before this rule). Private, CGNAT and link-local destinations are
+#     refused whichever way the forward would go. ---
+add firewall rule
+set firewall.@rule[-1].name='IoT no local networks'
+set firewall.@rule[-1].src='iot'
+set firewall.@rule[-1].dest='*'
+set firewall.@rule[-1].proto='all'
+set firewall.@rule[-1].family='ipv4'
+add_list firewall.@rule[-1].dest_ip='10.0.0.0/8'
+add_list firewall.@rule[-1].dest_ip='172.16.0.0/12'
+add_list firewall.@rule[-1].dest_ip='192.168.0.0/16'
+add_list firewall.@rule[-1].dest_ip='100.64.0.0/10'
+add_list firewall.@rule[-1].dest_ip='169.254.0.0/16'
+set firewall.@rule[-1].target='REJECT'
+
+add firewall rule
+set firewall.@rule[-1].name='IoT DHCP'
+set firewall.@rule[-1].src='iot'
+set firewall.@rule[-1].proto='udp'
+set firewall.@rule[-1].dest_port='67'
+set firewall.@rule[-1].target='ACCEPT'
+set firewall.@rule[-1].family='ipv4'
+
+add firewall rule
+set firewall.@rule[-1].name='IoT DNS'
+set firewall.@rule[-1].src='iot'
+set firewall.@rule[-1].proto='tcpudp'
+set firewall.@rule[-1].dest_port='53'
+set firewall.@rule[-1].target='ACCEPT'
+
+add firewall rule
+set firewall.@rule[-1].name='IoT ping'
+set firewall.@rule[-1].src='iot'
+set firewall.@rule[-1].proto='icmp'
+set firewall.@rule[-1].icmp_type='echo-request'
+set firewall.@rule[-1].target='ACCEPT'
+
 
 # --- Standard WAN input rules ---
 add firewall rule
@@ -1282,7 +1585,24 @@ set dhcp.guest.start='100'
 set dhcp.guest.limit='50'
 set dhcp.guest.leasetime='1h'
 set dhcp.guest.ignore='1'
+
+# --- IoT DHCP (IPv4 only). Not deleted first, like private: a bond spoke's
+#     ignore='1' must survive the rebuild. ---
+set dhcp.iot=dhcp
+set dhcp.iot.interface='iot'
+set dhcp.iot.start='100'
+set dhcp.iot.limit='150'
+set dhcp.iot.leasetime='12h'
+set dhcp.iot.ra='disabled'
+set dhcp.iot.dhcpv6='disabled'
 DHCP_EOF
+
+    # Appliances keep the address they first got (Home Assistant and the
+    # server's device hops find them by it): the dhcp hotplug pins each new
+    # IoT lease into this hosts file. dnsmasq reads it at start and on HUP;
+    # it must exist then, or the init script leaves the option out.
+    [ -f /etc/parahub/iot_hosts ] || : > /etc/parahub/iot_hosts
+    uci set dhcp.@dnsmasq[0].dhcphostsfile='/etc/parahub/iot_hosts'
 fi
 
 uci commit dhcp
@@ -1377,15 +1697,69 @@ if [ "$ROLE" != "bee" ]; then
     # Cloudflare over the raw WAN (bypassing Mullvad) and let a fast-SERVFAIL'ing unbound
     # poison results. strict-order keeps guest DNS on the VPN while unbound is up and falls
     # to DoH only when vps_gateway is down (no peer / pre-provisioning) — without DoH there
-    # DNS dies entirely and the router is unusable. server='10.99.0.1' is add_list'd first
-    # (above the DoH entry https-dns-proxy appends on start), so it stays the primary.
+    # DNS dies entirely and the router is unusable.
+    #
+    # The whole list is written HERE, declaratively (ph59). The package's
+    # dnsmasq_config_update pass used to rewrite it on every service start,
+    # and its backup step strips plain-host servers — 10.99.0.1 silently
+    # vanished from every node and all general resolution rode DoH over the
+    # raw WAN. The option is set to '-' (leave dnsmasq alone) in the
+    # https-dns-proxy block below, and its leftover state keys are cleaned so
+    # a later service stop cannot "restore" a stale pre-ph59 list. The canary
+    # domains (local-only → NXDOMAIN) keep clients on node dnsmasq:
+    # use-application-dns.net stops Firefox auto-enabling DoH,
+    # mask*.icloud.com stops iCloud Private Relay.
+    #
+    # A Mullvad-upgraded node (account marker) has vps_gateway down by design
+    # — 10.99.0.1 is unreachable there and a dead strict-order primary would
+    # add a timeout to every uncached lookup — so it gets the DoH-only list.
+    # parahub-mullvad setup/remove maintains the same invariant at runtime
+    # (rebuild_dns_chain).
     uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
-    uci add_list dhcp.@dnsmasq[0].server='10.99.0.1'
+    uci -q delete dhcp.@dnsmasq[0].doh_server 2>/dev/null || true
+    uci -q delete dhcp.@dnsmasq[0].doh_backup_server 2>/dev/null || true
+    uci -q delete dhcp.@dnsmasq[0].doh_backup_noresolv 2>/dev/null || true
+    if [ ! -f /etc/parahub/mullvad_account ]; then
+        uci add_list dhcp.@dnsmasq[0].server='10.99.0.1'
+    fi
+    for canary in use-application-dns.net mask.icloud.com mask-h2.icloud.com; do
+        uci add_list dhcp.@dnsmasq[0].server="/${canary}/"
+    done
+    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5053'
+    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5054'
     uci set dhcp.@dnsmasq[0].noresolv='1'
     uci set dhcp.@dnsmasq[0].strictorder='1'
     uci commit dhcp
 
-    # https-dns-proxy auto-injects 127.0.0.1#5053/5054 into dnsmasq config on start.
+    # Resolver instances are infrastructure, not owner state — converge them
+    # to the canonical pair (cloudflare :5053 + google :5054) on every run
+    # (ph59). /etc/config/https-dns-proxy survives every sysupgrade, so
+    # early-generation nodes carried hand-era configs forever (AB47: a single
+    # resolver plus a stray 'main' global section with listen_addr 0.0.0.0);
+    # with dnsmasq on no-resolv these proxies are its only general upstreams,
+    # so a drifted set is degraded or dead client DNS. The global section is
+    # NAMED 'config' — the stray one is 'main'; only the stray is deleted.
+    while uci -q delete https-dns-proxy.@https-dns-proxy[0]; do :; done
+    uci -q delete https-dns-proxy.main
+    uci add https-dns-proxy https-dns-proxy >/dev/null
+    uci set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='1.1.1.1,1.0.0.1'
+    uci set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://cloudflare-dns.com/dns-query'
+    uci set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+    uci set https-dns-proxy.@https-dns-proxy[-1].listen_port='5053'
+    uci add https-dns-proxy https-dns-proxy >/dev/null
+    uci set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='8.8.8.8,8.8.4.4'
+    uci set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://dns.google/dns-query'
+    uci set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+    uci set https-dns-proxy.@https-dns-proxy[-1].listen_port='5054'
+    # '-' = never touch dnsmasq config: the resolver chain above is authored
+    # declaratively and the package's rewrite pass would strip the plain-host
+    # 10.99.0.1 primary from it on every start ('-' fails its is_alnum gate,
+    # so both the server-injection and the backup/strip pass no-op). The
+    # force_dns hijack keeps working — its ports come from force_dns_port,
+    # not from the dnsmasq pass.
+    uci set https-dns-proxy.config.dnsmasq_config_update='-'
+    uci commit https-dns-proxy
+
     # NoTrack rules dir is missing on some 25.12.x targets — pre-create to avoid noise.
     mkdir -p /usr/share/nftables.d/ruleset-post
     /etc/init.d/https-dns-proxy enable 2>/dev/null || true
@@ -1567,6 +1941,10 @@ echo "YGGDRASIL_ADDRESS=${YGG_ADDR}" >> /etc/parahub/keys
 #     Guest: NAT66 through router's 200:: address (outbound-only)
 # ============================================================================
 
+# Rewritten below on every run; a bee has no ygg0, so it keeps none
+NAT66_INC=/etc/nftables.d/30-parahub-ygg-nat66.nft
+rm -f "$NAT66_INC"
+
 if [ "$ROLE" != "bee" ]; then
     # Extract Yggdrasil 300::/64 subnet
     YGG_SUBNET=$(yggdrasil -subnet -useconffile /etc/yggdrasil.conf 2>/dev/null)
@@ -1597,11 +1975,27 @@ PRIV6_EOF
         logger -t parahub-mesh "Warning: Could not extract Yggdrasil subnet"
     fi
 
-    # NAT66 for guest: masquerade through router's Yggdrasil address
-    # Guest can access Parahub services but is NOT reachable from outside
-    nft add table ip6 parahub_nat66 2>/dev/null
-    nft add chain ip6 parahub_nat66 postrouting '{ type nat hook postrouting priority 100; policy accept; }'
-    nft add rule ip6 parahub_nat66 postrouting oifname "ygg0" masquerade
+    # NAT66 through the router's Yggdrasil address. Yggdrasil drops any packet
+    # whose source is not this node's own address or /64, so everything else
+    # that leaves through ygg0 is masqueraded as the node: guests
+    # (fd00:bee5::/64, outbound only) and private clients holding a bonded
+    # peer's prefix. The node's own /64 stays end to end. Written as a fw4
+    # include so the chain returns with every firewall reload and every boot;
+    # as a runtime table it was gone after the first plain reboot.
+    NAT66_OWN=""
+    [ -n "$YGG_SUBNET_PREFIX" ] && NAT66_OWN="${YGG_SUBNET_PREFIX}::/64"
+    case "$YGG_ADDR" in
+        *:*) NAT66_OWN="${NAT66_OWN:+$NAT66_OWN, }$YGG_ADDR" ;;
+    esac
+    NAT66_MATCH=""
+    [ -n "$NAT66_OWN" ] && NAT66_MATCH="ip6 saddr != { $NAT66_OWN } "
+    mkdir -p "${NAT66_INC%/*}"
+    cat > "$NAT66_INC" <<-NAT66_EOF
+chain parahub_ygg_nat66 {
+	type nat hook postrouting priority srcnat; policy accept;
+	oifname "ygg0" ${NAT66_MATCH}masquerade
+}
+NAT66_EOF
 
     # Guest needs a ULA address for IPv6 connectivity (source for NAT66).
     # IPv6 groups must be hex — "fd00:para:guest" was rejected by netifd as INVALID_ADDRESS.
@@ -1739,6 +2133,7 @@ if [ "$ROLE" = "bee" ]; then
     logger -t parahub-mesh "bat0 gw_mode: client (uses Bumblebee as gateway)"
 else
     logger -t parahub-mesh "Guest: ${PUBLIC_SSID} @ ${GUEST_IP}/24"
+    logger -t parahub-mesh "IoT: ${IOT_SSID} @ ${IOT_IP}/24 (AP disabled=${IOT_DISABLED})"
     logger -t parahub-mesh "Mesh ID: ${MESH_ID}"
     logger -t parahub-mesh "Yggdrasil: ${YGG_ADDR}"
     logger -t parahub-mesh "Guest internet: VPS gateway (auto-configured via heartbeat)"

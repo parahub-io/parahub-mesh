@@ -165,34 +165,67 @@ case "$1" in
     # Shapes all local ↔ mesh traffic on bat0 to HOST_RATE total.
     # bat0 is the batman-adv soft interface — single chokepoint for local traffic.
     # Relay traffic between hardifs (mesh0/mesh1) stays inside batman-adv — NOT affected.
+    #
+    # What the budget bounds is freeride: this node's own traffic riding a
+    # DONOR's internet uplink. Two flows on bat0 are not that and are exempt —
+    # Yggdrasil management (IPv6) and the same-owner bond, which is private L2
+    # between the owner's own nodes and reaches no uplink at all.
+    #
+    # The two directions need different classifiers because the traffic that
+    # matters now rides tagged VLANs (bat0.30 transit since ph55, bat0.10
+    # guest). On EGRESS the frames hit bat0's qdisc already tagged, so no u32
+    # match can see the inner header — the bond is picked out by the fwmark
+    # parahub-bond sets on its WireGuard socket. On INGRESS the plain-IPv4
+    # mirror on bat0 never matched a tagged frame at all (skb->protocol is
+    # 802.1Q at the ingress hook), so the download half of the budget had gone
+    # dead: mirror bat0.30 instead, where the VLAN device presents plain IPv4,
+    # and exempt the bond by its UDP port on the ifb side.
     HOST_IFACE="bat0"
+    TRANSIT_IFACE="bat0.30"
+    BOND_PORT=51830
+    BOND_MARK=0x30
 
     # --- Egress: local clients → mesh (upload) ---
     tc qdisc del dev $HOST_IFACE root 2>/dev/null
     tc qdisc add dev $HOST_IFACE root handle 1: htb default 10
     tc class add dev $HOST_IFACE parent 1: classid 1:1 htb rate 1000mbit
     tc class add dev $HOST_IFACE parent 1:1 classid 1:10 htb rate $HOST_RATE ceil $HOST_RATE  # host tier
-    tc class add dev $HOST_IFACE parent 1:1 classid 1:20 htb rate 1000mbit                     # IPv6 exempt
+    tc class add dev $HOST_IFACE parent 1:1 classid 1:20 htb rate 1000mbit                     # exempt tier
     tc qdisc add dev $HOST_IFACE parent 1:10 fq_codel
     tc qdisc add dev $HOST_IFACE parent 1:20 fq_codel
 
     # Exempt IPv6 (Yggdrasil management) from shaping
     tc filter add dev $HOST_IFACE parent 1: protocol ipv6 prio 1 u32 match u32 0 0 flowid 1:20
+    # Exempt the same-owner bond (fwmark from parahub-bond; `protocol all`
+    # because these frames carry the transit VLAN tag)
+    tc filter add dev $HOST_IFACE parent 1: protocol all prio 2 handle $BOND_MARK fw flowid 1:20
 
     # --- Ingress: mesh → local clients (download) via IFB ---
-    # Only mirror IPv4 — IPv6 (Yggdrasil) passes through bat0 unmodified
+    # Only mirror IPv4 — IPv6 (Yggdrasil) passes through unmodified
     ip link add ifb-host type ifb 2>/dev/null
     ip link set ifb-host up
     tc qdisc del dev $HOST_IFACE ingress 2>/dev/null
     tc qdisc add dev $HOST_IFACE ingress
     tc filter add dev $HOST_IFACE parent ffff: protocol ip u32 match u32 0 0 \
         action mirred egress redirect dev ifb-host
+    if [ -d "/sys/class/net/$TRANSIT_IFACE" ]; then
+        tc qdisc del dev $TRANSIT_IFACE ingress 2>/dev/null
+        tc qdisc add dev $TRANSIT_IFACE ingress
+        tc filter add dev $TRANSIT_IFACE parent ffff: protocol ip u32 match u32 0 0 \
+            action mirred egress redirect dev ifb-host
+    fi
 
     tc qdisc del dev ifb-host root 2>/dev/null
     tc qdisc add dev ifb-host root handle 1: htb default 10
-    tc class add dev ifb-host parent 1: classid 1:1 htb rate $HOST_RATE ceil $HOST_RATE
+    tc class add dev ifb-host parent 1: classid 1:1 htb rate 1000mbit
     tc class add dev ifb-host parent 1:1 classid 1:10 htb rate $HOST_RATE ceil $HOST_RATE
+    tc class add dev ifb-host parent 1:1 classid 1:20 htb rate 1000mbit
     tc qdisc add dev ifb-host parent 1:10 fq_codel
+    tc qdisc add dev ifb-host parent 1:20 fq_codel
+    # Bond download: the mirred redirect runs before netfilter, so the skb
+    # carries no mark here — match the peer's WireGuard source port instead
+    tc filter add dev ifb-host parent 1: protocol ip prio 1 \
+        u32 match ip protocol 17 0xff match ip sport $BOND_PORT 0xffff flowid 1:20
 
     logger -t parahub-speed "Host speed control initialized: ${HOST_RATE} total on ${HOST_IFACE}"
     ;;
@@ -200,6 +233,7 @@ case "$1" in
   stop_host)
     tc qdisc del dev bat0 root 2>/dev/null
     tc qdisc del dev bat0 ingress 2>/dev/null
+    tc qdisc del dev bat0.30 ingress 2>/dev/null
     ip link del ifb-host 2>/dev/null
     logger -t parahub-speed "Host speed control removed"
     ;;

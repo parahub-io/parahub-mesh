@@ -10,8 +10,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
-OPENWRT_VERSION="${OPENWRT_VERSION:-25.12.5}"
-PARAHUB_BUILD="${PARAHUB_BUILD:-57}"
+OPENWRT_VERSION="${OPENWRT_VERSION:-25.12.6}"
+PARAHUB_BUILD="${PARAHUB_BUILD:-79}"
 FIRMWARE_VERSION="${OPENWRT_VERSION}-ph${PARAHUB_BUILD}"
 
 # ============================================================================
@@ -30,6 +30,7 @@ MESH_ID="parahub.io/mesh"
 MESH_KEY="ndIPclyqSn9LaCki"
 FREE_SSID="parahub.io/free"
 PRIVATE_SSID="Parahub"
+WIFI_COUNTRY="PT"
 
 ISLAND_CONF="${ISLAND_CONF:-${PROJECT_DIR}/island.conf}"
 if [ -f "$ISLAND_CONF" ]; then
@@ -39,7 +40,7 @@ fi
 
 # The values travel through a sourced shell file, sed replacements and uci
 # heredocs — keep them free of characters that would break those layers.
-for var in HOME_DOMAIN HOME_YGG YGG_PEERS STATUS_DOMAIN MESH_ID MESH_KEY FREE_SSID PRIVATE_SSID; do
+for var in HOME_DOMAIN HOME_YGG YGG_PEERS STATUS_DOMAIN MESH_ID MESH_KEY FREE_SSID PRIVATE_SSID WIFI_COUNTRY; do
     case "${!var}" in
         *"'"* | *'&'* | *'|'* | *'\'* | *$'\n'*)
             echo "Error: island.conf: $var must not contain quotes, &, |, backslash or newlines" >&2
@@ -49,6 +50,10 @@ for var in HOME_DOMAIN HOME_YGG YGG_PEERS STATUS_DOMAIN MESH_ID MESH_KEY FREE_SS
 done
 if [ "${#MESH_KEY}" -lt 8 ] || [ "${#MESH_KEY}" -gt 63 ]; then
     echo "Error: island.conf: MESH_KEY must be 8-63 characters (SAE passphrase)" >&2
+    exit 1
+fi
+if ! [[ "$WIFI_COUNTRY" =~ ^([A-Z]{2}|00)?$ ]]; then
+    echo "Error: island.conf: WIFI_COUNTRY must be an ISO 3166-1 alpha-2 code (e.g. PT), 00 or empty" >&2
     exit 1
 fi
 case "$STATUS_DOMAIN" in
@@ -71,6 +76,10 @@ OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_DIR}/output}"
 
 device_config() {
     local device="$1"
+    # Radio facts per model, shipped as /etc/parahub/radio: OUTDOOR=1 marks a
+    # fixed outdoor unit, TXPOWER_2G is the 2.4 GHz power in dBm.
+    OUTDOOR="0"
+    TXPOWER_2G="20"
     case "$device" in
         axt1800)
             OPENWRT_TARGET="qualcommax/ipq60xx"
@@ -115,6 +124,9 @@ device_config() {
             PROFILE="cudy_ap3000outdoor-v1"
             FIRMWARE_ROLE="bumblebee"
             PORT_MAP="eth0:wan"
+            # Mounted outdoors: in the EU 5150-5350 MHz is not for fixed
+            # outdoor installations, so its 5 GHz radio stays off.
+            OUTDOOR="1"
             ;;
         *)
             return 1
@@ -130,7 +142,7 @@ device_config() {
 PACKAGES_BEE=(
     kmod-batman-adv
     batctl-full
-    wpad-mesh-openssl
+    wpad-openssl
     -wpad-basic-mbedtls
     -wpad-mesh-mbedtls
     yggdrasil
@@ -145,7 +157,7 @@ PACKAGES_BEE=(
 PACKAGES_BUMBLEBEE=(
     kmod-batman-adv
     batctl-full
-    wpad-mesh-openssl
+    wpad-openssl
     -wpad-basic-mbedtls
     -wpad-mesh-mbedtls
     yggdrasil
@@ -239,6 +251,7 @@ build_firmware() {
     echo "$FIRMWARE_VERSION" > "$tmpfiles/etc/parahub/version"
     echo "$PROFILE" > "$tmpfiles/etc/parahub/profile"
     echo "$PORT_MAP" > "$tmpfiles/etc/parahub/port_map"
+    printf "OUTDOOR='%s'\nTXPOWER_2G='%s'\n" "$OUTDOOR" "$TXPOWER_2G" > "$tmpfiles/etc/parahub/radio"
 
     # Island identity — ships inside the image (NOT in sysupgrade.conf), so it
     # re-arrives with every OTA: build-time state, like role/version above.
@@ -252,6 +265,7 @@ build_firmware() {
         echo "MESH_KEY='${MESH_KEY}'"
         echo "FREE_SSID='${FREE_SSID}'"
         echo "PRIVATE_SSID='${PRIVATE_SSID}'"
+        echo "WIFI_COUNTRY='${WIFI_COUNTRY}'"
     } > "$tmpfiles/etc/parahub/home"
 
     # The guest status page is static HTML (no shell to source /etc/parahub/

@@ -10,56 +10,300 @@
 #   parahub-bond apply '<bond json>'   (from parahub-heartbeat)
 #   parahub-bond boot                  (init.d — replay /etc/parahub/bond.json)
 #   parahub-bond off                   (no bond in the reply — tear down)
+#   parahub-bond lancheck              (verify the house-LAN paths, see below)
 #
 # MTU chain: bat0 1610 > bat0.30 1610 > wg_bond 1542 > gretap 1500 — full
 # Ethernet frames cross buildings, batman-adv fragments over the 1500 radio
 # hardifs. The spoke suppresses its private DHCP pool (one L2 = one master);
 # teardown restores it so a lost bond never leaves a building leaseless.
+#
+# IoT network (ph68+): a second GRETAP per peer, keyed (GRE key 2) so the
+# kernel keeps it apart from the keyless private tunnel between the same two
+# addresses, bridged into br-iot. Same one-master rule for the IoT pool. A
+# peer on older firmware has no keyed tunnel and drops these frames.
+#
+# Bond over the wire (ph75+): a peer whose WAN shares this node's house LAN
+# comes with lan_ip, its WAN address, and the WireGuard endpoint is that
+# address instead of the transit one - the mesh radio between two of the
+# owner's nodes is the weak link, the cable is not (2026-10-29: a
+# spoke's mesh TX failed on 94 % of frames, its clients got 0.6 Mbit/s; over
+# the house LAN the same pair ran at 742 Mbit/s). Only house-LAN addresses
+# appear on that wire: the LAN there forwarded nothing addressed 172.30.x
+# between the two WAN ports. lan_paths verifies the path on every call and
+# falls back to the transit endpoint for LAN_RETRY seconds when it does not
+# answer; WireGuard itself follows whichever address the peer last sent from,
+# so a peer that reaches us over the cable puts the session back on it.
 
 CONF=/etc/parahub/bond.json
 STATE=/tmp/parahub-bond.applied
+ROUTES=/tmp/parahub-bond.routes
+LANPEERS=/tmp/parahub-bond.lanpeers   # "pubkey bond_ip transit_ip lan_ip" per wired peer
+LANRULES=/tmp/parahub-bond.lanrules   # "from to" of the priority-98 rules below
+LANOFF=/tmp/parahub-bond.lanoff       # .<bond_ip>: uptime when the LAN path last failed
+LAN_RETRY=1800
 DHCP_MARKER=/etc/parahub/bond_dhcp_suppressed
 WG_KEY=/etc/parahub/wg_vps_private.key
 WG_PORT=51830
+# Outgoing bond packets carry this fwmark so the host budget cap can tell them
+# apart from freeride traffic (parahub-speed-control init_host, prio-2 fw
+# filter). The bond is private L2 between the owner's own nodes and never
+# touches a donor's uplink, so the freeride budget must not shape it. Egress
+# needs the mark because the cap sits on bat0, where these packets are already
+# VLAN-tagged and no u32 port match can reach the inner header; the ingress
+# half matches the port directly on bat0.30. No routing rule matches marks.
+WG_FWMARK=0x30
 
 [ "$(cat /etc/parahub/role 2>/dev/null)" = "bumblebee" ] || exit 0
 
 ACTION="$1"
 
+# The pools the bond takes over on a spoke: private always, IoT where the
+# firmware carries it
+bond_pools() {
+    echo private
+    uci -q get dhcp.iot >/dev/null && echo iot
+}
+
+# $1 = the log line for the change (teardown and a spoke promoted to hub
+# both re-enable the pools, for opposite reasons)
 restore_dhcp() {
+    local p
     if [ -f "$DHCP_MARKER" ]; then
-        uci -q delete dhcp.private.ignore
+        for p in $(bond_pools); do
+            uci -q delete "dhcp.${p}.ignore"
+        done
         uci commit dhcp
         /etc/init.d/dnsmasq restart
         rm -f "$DHCP_MARKER"
-        logger -t parahub-bond "Bond down: local private DHCP restored"
+        logger -t parahub-bond "$1"
     fi
 }
 
+# Checked per pool: a spoke upgraded from firmware without the IoT pool
+# already has private suppressed and must still suppress IoT
 suppress_dhcp() {
-    if [ "$(uci -q get dhcp.private.ignore)" != "1" ]; then
-        uci set dhcp.private.ignore='1'
+    local p changed=""
+    for p in $(bond_pools); do
+        if [ "$(uci -q get "dhcp.${p}.ignore")" != "1" ]; then
+            uci set "dhcp.${p}.ignore=1"
+            changed="${changed:+$changed }$p"
+        fi
+    done
+    [ -f "$DHCP_MARKER" ] || touch "$DHCP_MARKER"
+    if [ -n "$changed" ]; then
         uci commit dhcp
         /etc/init.d/dnsmasq restart
-        touch "$DHCP_MARKER"
-        logger -t parahub-bond "Spoke: local private DHCP suppressed (hub is the pool master)"
+        logger -t parahub-bond "Spoke: local DHCP suppressed for ${changed} (hub is the pool master)"
     fi
+}
+
+bond_links() {
+    ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^bond_g[ti]' | sed 's/@.*//'
 }
 
 teardown_links() {
-    local l
-    for l in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
-        ip link del "${l%%@*}" 2>/dev/null
+    local l f t
+    for l in $(bond_links); do
+        ip link del "$l" 2>/dev/null
     done
     ip link del wg_bond 2>/dev/null
+    if [ -f "$LANRULES" ]; then
+        while read -r f t; do
+            [ -n "$t" ] && ip rule del from "$f" to "$t" lookup main priority 98 2>/dev/null
+        done < "$LANRULES"
+        rm -f "$LANRULES"
+    fi
+    rm -f "$LANPEERS"
+    if [ -f "$ROUTES" ]; then
+        while read -r s; do
+            [ -n "$s" ] && ip -6 route del "$s" dev br-private 2>/dev/null
+        done < "$ROUTES"
+        rm -f "$ROUTES"
+    fi
     rm -f "$STATE"
 }
 
+# TCP across the bond must fit one mesh frame. A client IP packet of P bytes
+# crosses as P + 14 (its Ethernet header) + 24 (GRE/IP), padded by WireGuard
+# to a multiple of 16, + 60 (WireGuard) + 18 (eth + transit VLAN) + 10
+# (batadv) on a 1500-byte mesh interface: P = 1370 is the largest that fits
+# (1371 fragments - counted with batctl s frag_tx). Anything bigger batman
+# splits in two, and the pair sees 3-16 % loss and 100-400 ms RTT where
+# single frames see none (2026-10-23: a spoke's PC uploaded at
+# 0 Mbit/s, 32 with the clamp). MSS per family: 1320 over IPv4 (1360-byte
+# packets), 1310 over IPv6 (1370) - all parahub.io traffic on the mesh is
+# IPv6. Every member clamps, not just the hub: IPv6 is routed by whichever
+# member the client picked, and a flow a spoke routes is only bridged at the
+# hub, where no inet hook sees it (2026-10-26: a phone on the hub
+# sent its IPv6 through a spoke unclamped - a 1.1 MB upload took 17-21 s
+# instead of 3). The clamp only lowers: a client asking for less keeps its
+# value. UDP (QUIC) is not covered.
+# fw4 only flushes its own table, so this one survives firewall reloads.
+MSS_TABLE="inet parahub_mss"
+MSS4=1320
+MSS6=1310
+
+mss_clamp_on() {
+    # Rebuilt when the rules differ: a node that took a new parahub-bond
+    # without a reboot still holds the previous build's runtime table
+    nft list chain $MSS_TABLE clamp 2>/dev/null | grep -q "maxseg size set $MSS6" && return 0
+    nft delete table $MSS_TABLE 2>/dev/null
+    nft add table $MSS_TABLE
+    nft add chain $MSS_TABLE clamp '{ type filter hook forward priority -150; }'
+    for dir in iifname oifname; do
+        nft add rule $MSS_TABLE clamp "meta nfproto ipv4 $dir { \"br-private\", \"br-iot\" } tcp flags syn tcp option maxseg size > $MSS4 tcp option maxseg size set $MSS4"
+        nft add rule $MSS_TABLE clamp "meta nfproto ipv6 $dir { \"br-private\", \"br-iot\" } tcp flags syn tcp option maxseg size > $MSS6 tcp option maxseg size set $MSS6"
+    done
+    logger -t parahub-bond "TCP MSS clamped to $MSS4 (IPv4) / $MSS6 (IPv6) so bond traffic fits one mesh frame"
+}
+
+# IPv6 default-router preference on the bonded L2 (RFC 4191). Every member
+# announces its own /64 and itself as a default router; with equal
+# preferences the client picks any of them, so a phone on one node's AP
+# could send its IPv6 through another and cross the bond both ways. The hub
+# announces high and spokes low: IPv6 leaves through the hub as IPv4 does
+# (the hub is the only DHCP master), and a client falls back to a spoke by
+# itself when the hub stops answering.
+# $1 = high | low | empty (bond gone: back to odhcpd's default, medium)
+ra_preference() {
+    [ "$(uci -q get dhcp.private.ra_preference)" = "$1" ] && return 0
+    if [ -n "$1" ]; then
+        uci set dhcp.private.ra_preference="$1"
+    else
+        uci -q delete dhcp.private.ra_preference
+    fi
+    uci commit dhcp
+    /etc/init.d/odhcpd reload
+    logger -t parahub-bond "IPv6 router preference on the private L2: ${1:-medium}"
+}
+
+mss_clamp_off() {
+    nft list table $MSS_TABLE >/dev/null 2>&1 || return 0
+    nft delete table $MSS_TABLE
+    logger -t parahub-bond "TCP MSS clamp removed"
+}
+
+# Fragmentation-free bond by design: the hub's private and IoT pools hand the
+# island's clients DHCP option 26 (interface MTU) 1370 and every member's RA
+# carries the same MTU, so UDP (QUIC, video) fits one mesh frame the way TCP
+# does through the MSS clamp - which stays, since not every client honours
+# option 26 (Android ignores it). 1370 is the largest IP packet that crosses
+# the bond in one frame (see the MSS note above). Removed with the bond.
+# $1 = on | off; on a spoke `on` means RA MTU only (its pools are suppressed).
+BOND_MTU=1370
+bond_mtu() {
+    local p changed_dhcp="" changed_ra=""
+    for p in $(bond_pools); do
+        if [ "$1" = on ] && [ "$ROLE_B" = hub ]; then
+            uci -q get "dhcp.${p}.dhcp_option" | tr ' ' '\n' | grep -qx "26,${BOND_MTU}" && continue
+            uci add_list "dhcp.${p}.dhcp_option=26,${BOND_MTU}"
+            changed_dhcp=1
+        else
+            uci -q get "dhcp.${p}.dhcp_option" | tr ' ' '\n' | grep -qx "26,${BOND_MTU}" || continue
+            uci del_list "dhcp.${p}.dhcp_option=26,${BOND_MTU}"
+            changed_dhcp=1
+        fi
+    done
+    if [ "$1" = on ]; then
+        [ "$(uci -q get dhcp.private.ra_mtu)" = "$BOND_MTU" ] || { uci set dhcp.private.ra_mtu="$BOND_MTU"; changed_ra=1; }
+    else
+        [ -z "$(uci -q get dhcp.private.ra_mtu)" ] || { uci -q delete dhcp.private.ra_mtu; changed_ra=1; }
+    fi
+    [ -n "$changed_dhcp$changed_ra" ] || return 0
+    uci commit dhcp
+    [ -n "$changed_dhcp" ] && /etc/init.d/dnsmasq restart
+    [ -n "$changed_ra" ] && /etc/init.d/odhcpd reload
+    logger -t parahub-bond "Client MTU ${BOND_MTU} on the bonded L2: $1 (DHCP option 26 on the hub's pools, RA MTU on every member)"
+}
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+# This node's transit address (bat0.30 also holds the /32 gateway anycast)
+own_transit() {
+    ip -4 -o addr show dev bat0.30 2>/dev/null | awk '{print $4}' | grep '^172\.30\.' | cut -d/ -f1 | head -1
+}
+
+# WireGuard sends from the address the peer last reached it on. After a
+# packet that came over the mesh that is the transit address, and
+# "from 172.30.0.0/16 lookup 100" would route a LAN-bound packet from it into
+# the guest VPN table instead of the WAN. This rule keeps it on the main table,
+# where the WAN zone's masquerade puts the WAN address on the wire.
+lan_rule() {
+    ip rule show | grep -q "from $1 to $2 lookup main" && return 0
+    ip rule add from "$1" to "$2" lookup main priority 98 && echo "$1 $2" >> "$LANRULES"
+}
+
+# $1 pubkey $2 bond ip $3 transit ip $4 lan ip $5 why
+lan_off() {
+    wg set wg_bond peer "$1" endpoint "$3:$WG_PORT" 2>/dev/null
+    [ -f "$LANOFF.$2" ] || logger -t parahub-bond "Bond to $2: LAN path $4 unusable ($5), on the mesh via $3 for $((LAN_RETRY / 60)) min"
+    uptime_s > "$LANOFF.$2"
+}
+
+# The tunnel answers: three tries 5 s apart, any reply counts. A single
+# 2-ping check hit a 12-second stall shortly after a rebuild and sent a
+# healthy cable path to the mesh for 30 minutes (2026-10-29); a
+# real failure costs ~20 s more before the fallback.
+lan_alive() {
+    local n=0
+    while [ $n -lt 3 ]; do
+        ping -c 2 -W 2 "$1" >/dev/null 2>&1 && return 0
+        n=$((n + 1))
+        [ $n -lt 3 ] && sleep 5
+    done
+    return 1
+}
+
+# Put each wired peer on its LAN endpoint and check that the tunnel answers
+# there; fall back to the transit endpoint when it does not.
+lan_paths() {
+    [ -s "$LANPEERS" ] || return 0
+    local own pk bip ep lip cur t now
+    own=$(own_transit)
+    now=$(uptime_s)
+    while read -r pk bip ep lip; do
+        [ -n "$lip" ] || continue
+        [ -n "$own" ] && lan_rule "$own" "$lip"
+        cur=$(wg show wg_bond endpoints 2>/dev/null | awk -v p="$pk" '$1 == p {print $2}')
+        if [ "$cur" != "$lip:$WG_PORT" ]; then
+            # A recent failure keeps the peer on the mesh - unless the peer
+            # has moved the session onto the cable itself (caught above)
+            if [ -f "$LANOFF.$bip" ]; then
+                t=$(cat "$LANOFF.$bip" 2>/dev/null)
+                [ $((now - ${t:-0})) -lt "$LAN_RETRY" ] && continue
+            fi
+            # Moved only when the peer's WAN address answers at all
+            if ! ping -c 1 -W 1 "$lip" >/dev/null 2>&1; then
+                lan_off "$pk" "$bip" "$ep" "$lip" "its WAN address does not answer"
+                continue
+            fi
+            wg set wg_bond peer "$pk" endpoint "$lip:$WG_PORT"
+        fi
+        if lan_alive "$bip"; then
+            if [ -f "$LANOFF.$bip" ]; then
+                rm -f "$LANOFF.$bip"
+                logger -t parahub-bond "Bond to $bip back on the LAN path ($lip)"
+            fi
+        else
+            lan_off "$pk" "$bip" "$ep" "$lip" "no answer through the tunnel"
+        fi
+    done < "$LANPEERS"
+}
+
 case "$ACTION" in
+    lancheck)
+        [ -s "$CONF" ] || exit 0
+        ip link show wg_bond >/dev/null 2>&1 || exit 0
+        lan_paths
+        exit 0
+        ;;
     off)
         rm -f "$CONF"
         teardown_links
-        restore_dhcp
+        restore_dhcp "Bond down: local DHCP restored"
+        mss_clamp_off
+        ra_preference ""
+        bond_mtu off
         exit 0
         ;;
     boot)
@@ -71,7 +315,7 @@ case "$ACTION" in
         [ -n "$JSON" ] || exit 1
         ;;
     *)
-        echo "Usage: $0 apply '<json>' | boot | off" >&2
+        echo "Usage: $0 apply '<json>' | boot | off | lancheck" >&2
         exit 1
         ;;
 esac
@@ -84,10 +328,12 @@ LOCAL_IP=$(jsonfilter -s "$JSON" -e '$.local_ip' 2>/dev/null)
 HASH=$(echo "$JSON" | sha256sum | cut -d' ' -f1)
 
 # Full rebuild when the config changed or the WG interface is missing
+REBUILT=""
 if [ "$(cat "$STATE" 2>/dev/null)" != "$HASH" ] || ! ip link show wg_bond >/dev/null 2>&1; then
+    REBUILT=1
     teardown_links
     ip link add wg_bond type wireguard || exit 1
-    wg set wg_bond listen-port "$WG_PORT" private-key "$WG_KEY"
+    wg set wg_bond listen-port "$WG_PORT" private-key "$WG_KEY" fwmark "$WG_FWMARK"
     ip addr add "${LOCAL_IP}/16" dev wg_bond
     ip link set wg_bond mtu 1542 up
 
@@ -97,34 +343,89 @@ if [ "$(cat "$STATE" 2>/dev/null)" != "$HASH" ] || ! ip link show wg_bond >/dev/
         [ -n "$PK" ] || break
         EP=$(jsonfilter -s "$JSON" -e "\$.peers[$i].endpoint_ip" 2>/dev/null)
         BIP=$(jsonfilter -s "$JSON" -e "\$.peers[$i].bond_ip" 2>/dev/null)
+        LIP=$(jsonfilter -s "$JSON" -e "\$.peers[$i].lan_ip" 2>/dev/null)
+        echo "$LIP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || LIP=""
+        TARGET="$EP"
+        if [ -n "$LIP" ]; then
+            echo "$PK $BIP $EP $LIP" >> "$LANPEERS"
+            # Starts on the cable unless that path failed recently; the
+            # delayed lancheck below confirms it
+            [ -f "$LANOFF.$BIP" ] || TARGET="$LIP"
+        fi
         # Keepalive keeps the pair through NAT-less silence and detects a
         # re-keyed peer within minutes
-        wg set wg_bond peer "$PK" endpoint "${EP}:${WG_PORT}" \
+        wg set wg_bond peer "$PK" endpoint "${TARGET}:${WG_PORT}" \
             allowed-ips "${BIP}/32" persistent-keepalive 25
         GT="bond_gt$(echo "$BIP" | awk -F. '{print $3"_"$4}')"
         ip link add "$GT" type gretap local "$LOCAL_IP" remote "$BIP" ttl 64 2>/dev/null
         ip link set "$GT" mtu 1500 up
+        if [ -d /sys/class/net/br-iot ]; then
+            GI="bond_gi$(echo "$BIP" | awk -F. '{print $3"_"$4}')"
+            ip link add "$GI" type gretap local "$LOCAL_IP" remote "$BIP" key 2 ttl 64 2>/dev/null
+            ip link set "$GI" mtu 1500 up
+        fi
+        i=$((i + 1))
+    done
+    NPEERS=$i
+    # The other members' Yggdrasil /64s (see the route re-assert below)
+    : > "$ROUTES"
+    i=0
+    while :; do
+        S=$(jsonfilter -s "$JSON" -e "\$.ygg_subnets[$i]" 2>/dev/null)
+        [ -n "$S" ] || break
+        echo "$S" >> "$ROUTES"
         i=$((i + 1))
     done
     echo "$HASH" > "$STATE"
     [ "$ACTION" = "boot" ] || echo "$JSON" > "$CONF"
-    logger -t parahub-bond "Bond applied: role=$ROLE_B peers=$i local=$LOCAL_IP"
+    logger -t parahub-bond "Bond applied: role=$ROLE_B peers=$NPEERS local=$LOCAL_IP$([ -s "$LANPEERS" ] && echo " lan=$(wc -l < "$LANPEERS")")"
+    # A fresh wg_bond has no session yet and the peer may still be on its old
+    # config: check the cable paths once both had a moment
+    [ -s "$LANPEERS" ] && ( (sleep 30; /usr/bin/parahub-bond lancheck) </dev/null >/dev/null 2>&1 & )
 fi
 
-# Cheap re-assert every call: netifd reloads rebuild br-private and silently
+# Cheap re-assert every call: netifd reloads rebuild the bridges and silently
 # drop runtime-enslaved ports
-for GT in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
-    GT="${GT%%@*}"
-    if [ ! -d "/sys/class/net/br-private/brif/$GT" ]; then
-        ip link set "$GT" master br-private 2>/dev/null && \
-            logger -t parahub-bond "Re-enslaved $GT into br-private"
+for GT in $(bond_links); do
+    case "$GT" in
+        bond_gi*) BR=br-iot ;;
+        *) BR=br-private ;;
+    esac
+    [ -d "/sys/class/net/$BR" ] || continue
+    if [ ! -d "/sys/class/net/$BR/brif/$GT" ]; then
+        ip link set "$GT" master "$BR" 2>/dev/null && \
+            logger -t parahub-bond "Re-enslaved $GT into $BR"
     fi
 done
 
+# Every member keeps announcing its own Yggdrasil /64 on the bonded L2, so a
+# client holds one address per member and uses any of them as its source,
+# whichever router it sends through (the hub, unless it stopped answering -
+# see ra_preference). The node that forwards such a flow masquerades it as
+# itself (Yggdrasil drops a foreign source; the NAT66 include from
+# 99-parahub-mesh § 12) and must hand the de-NATed reply to the L2.
+# With only the kernel's 200::/7 via ygg0 the reply to a peer-prefix address
+# went back into the overlay, where the prefix owner's default-deny inbound
+# filter dropped it - parahub.io dead for private clients, IPv4 untouched
+# (2026-10-17). More specific than 200::/7; re-asserted every call
+# because a netifd reload of br-private flushes the routes with the device.
+if [ -f "$ROUTES" ]; then
+    while read -r s; do
+        [ -n "$s" ] && ip -6 route replace "$s" dev br-private metric 100 2>/dev/null
+    done < "$ROUTES"
+fi
+
+# Cable paths (skipped right after a rebuild - the delayed lancheck runs then)
+[ -n "$REBUILT" ] || lan_paths
+
+mss_clamp_on
 if [ "$ROLE_B" = "spoke" ]; then
     suppress_dhcp
+    ra_preference low
 else
-    restore_dhcp
+    restore_dhcp "Hub: local DHCP pools serve the island (spoke pools suppressed)"
+    ra_preference high
 fi
+bond_mtu on
 
 exit 0

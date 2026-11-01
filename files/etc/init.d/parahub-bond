@@ -12,7 +12,7 @@ stop() {
     # A real teardown (config removal + DHCP restore) comes from the
     # heartbeat calling `parahub-bond off`.
     local l
-    for l in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep '^bond_gt'); do
+    for l in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^bond_g[ti]'); do
         ip link del "${l%%@*}" 2>/dev/null
     done
     ip link del wg_bond 2>/dev/null

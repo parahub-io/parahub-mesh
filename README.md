@@ -36,6 +36,7 @@ explicit per-owner tunnel instead (see [Same-owner bonding](#same-owner-bonding)
 
 - **Private WiFi** (`Parahub`, 5GHz) — WPA3/SAE, password generated per node on a fresh flash (shown and changed in the platform UI), 802.11r/k/v seamless roaming across the owner's nodes
 - **Public WiFi** (`parahub.io/free`, 2.4GHz) — open network, client-isolated, carried mesh-wide on the guest VLAN to the elected gateway
+- **IoT WiFi** (`<private SSID>-IoT`, 2.4GHz, Bumblebee, off by default) — WPA2 on its own subnet for the owner's appliances (relays, weather stations, air conditioners). They get the internet and answer the private LAN, but reach neither it nor the node, guests, the overlay, or any private range on the WAN side. Switched on and renamed from the platform UI
 - **Mesh backhaul** (802.11s on both bands) — SAE-encrypted, batman-adv BATMAN_V routing
 - **Transit plane** (`bat0.30`, flat `172.30.0.0/16`) — node uplink: a node with no internet line of its own routes through one that has. The host part is derived from the node's mesh MAC — no DHCP, no host routes
 - **Yggdrasil overlay** — IPv6 management plane, OTA updates, Parahub services at full speed
@@ -50,7 +51,8 @@ WAN-less node → transit VLAN    → transit zone → policy routing (table 100
 
 Both end in a VPN tunnel, never in a node owner's raw WAN: there is deliberately no
 `transit → wan` forwarding, and with no VPN reachable the traffic is isolated instead. The
-tunnel is auto-configured via heartbeat API. DNS is forwarded through VPN (no leak).
+tunnel is auto-configured via heartbeat API once the node is admitted (see below). DNS is
+forwarded through VPN (no leak).
 
 ## Supported devices
 
@@ -88,7 +90,7 @@ The script automatically downloads the OpenWrt Image Builder on first run (~1.5G
 ./scripts/build.sh mt6000       # GL-MT6000 Bumblebee
 
 # Custom OpenWrt version
-OPENWRT_VERSION=25.12.0 ./scripts/build.sh mt3000
+OPENWRT_VERSION=25.12.5 ./scripts/build.sh mt3000   # default: 25.12.6
 
 # Extra packages
 PACKAGES_EXTRA="nano htop" ./scripts/build.sh axt1800
@@ -118,7 +120,10 @@ Or via LuCI web UI: System > Backup/Flash Firmware.
 ## After flashing — getting started
 
 First boot is zero-touch: the node configures itself, meshes with any Parahub node in
-radio range and appears in [parahub.io/iot](https://parahub.io/iot) within ~5 minutes.
+radio range and phones home within ~5 minutes. A node the backend has never seen waits
+there for the fleet operator to admit it: until then it gets no VPN tunnel, no part in the
+guest-gateway election and no bond, and works as a local router. Once admitted it appears
+in [parahub.io/iot](https://parahub.io/iot) and its next heartbeat sets up the rest.
 
 For the host/installer side — node roles, which port takes the internet on each device,
 cabling do & don't, WiFi networks, address recognition, speed tiers and human-level
@@ -139,7 +144,7 @@ The `99-parahub-mesh` uci-defaults script runs once on first boot and configures
 1. **Identity** — derives hostname, unique subnets and transit address from hardware MAC (`Parahub-XXXX`)
 2. **Network** — batman-adv mesh outside any bridge, local private bridge, guest and transit VLANs, guest isolation (Bumblebee), WireGuard stub
 3. **WiFi** — dual-band mesh backhaul, private AP (802.11r roaming), public AP
-4. **Firewall** — zone-based (lan/guest/transit/wan/vps_gateway/yggdrasil on a Bumblebee; a Bee has no guest or VPN zone), guest kill-switch, transit input rejected except ping, neighbour discovery, overlay peering and bond setup
+4. **Firewall** — zone-based (lan/guest/iot/transit/wan/vps_gateway/yggdrasil on a Bumblebee; a Bee has no guest or VPN zone), guest kill-switch, transit input rejected except ping, neighbour discovery, overlay peering and bond setup
 5. **Services** — heartbeat (5min), gateway health check (2min), OTA updates (nightly), status page (second uhttpd on `:8080`)
 6. **Yggdrasil** — generates node keys, connects to VPS peers (Bumblebee) or multicast (Bee)
 
@@ -149,7 +154,7 @@ Nodes check `manifest.json` nightly, compare SHA256, and auto-sysupgrade. Node i
 
 ### Heartbeat
 
-Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API responds with VPN configuration, sharing budgets, the guest-gateway election result, the same-owner bond config, paid client lists, the node's map coordinates, and firmware update info.
+Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API answers an admitted node with VPN configuration, sharing budgets, the guest-gateway election result, the same-owner bond config, paid client lists, the node's map coordinates, and firmware update info.
 
 Beats are also triggered out of band — by a guest DHCP lease and by guest-interface bringup — so a device with a full-speed pass is unshaped within seconds of joining instead of at the next scheduled beat.
 
@@ -172,6 +177,28 @@ idempotently and replays the last config on boot. Exactly one DHCP master per bo
 suppress their private pool and restore it if the bond disappears, so a broken tunnel never
 leaves a building without leases. MTU chain 1610 (`bat0`) > 1542 (WireGuard) > 1500 (GRETAP)
 — full-size Ethernet frames cross buildings and batman-adv fragments them over the radios.
+The IoT network rides the same bond in a tunnel of its own, so an appliance on any of the
+owner's nodes leases from the hub's IoT pool.
+
+When two of the owner's nodes share one house LAN, the bond runs over that cable instead of
+the radio, and falls back to the mesh by itself if the cable path stops answering. Two
+shapes count as one house LAN: both WAN ports behind the same upstream router, or a spoke's
+WAN port on a switch behind the hub's LAN. Heartbeats report the WAN address and a hash of
+the WAN gateway's MAC, and the backend pairs only nodes that match one of the two shapes —
+two houses that both number their LAN 192.168.1.0/24 are not one LAN. A node whose WAN port
+would carry the same MAC as its LAN ports (some models share one MAC across every port) gets
+a distinct WAN MAC, so a spoke behind the hub is never one address in two places.
+
+### Wired mesh
+
+Opt-in, one LAN port at a time: the chosen port becomes a batman-adv interface (the mesh
+over a cable, e.g. two nodes on one switch), the other LAN ports stay on the private bridge.
+It is not a default because batman-adv over Ethernet is unencrypted — anyone on that L2 can
+join the transport, which on the owner's own switch is the owner's call. Toggled per port
+from the platform UI or with `parahub-wired-mesh on <port>` / `off [<port>]`; the choice
+survives OTA updates. Never connect two nodes' LAN ports to one switch without wired mesh on
+exactly those ports: two private bridges joined by both the cable and the bond make an L2
+loop.
 
 ### Guest status page
 
@@ -185,10 +212,11 @@ Every node serves a read-only status page at `http://node.parahub.net` — exit 
 | `parahub-autoupdate` | OTA firmware updates with SHA256 verification |
 | `parahub-gw-check` | Gateway health monitoring, transit anycast, batman-adv mode, mesh-fallback routing |
 | `parahub-guest-gateway` | Applies the per-island guest-gateway election result — toggles guest-VLAN DHCP (called by heartbeat) |
-| `parahub-bond` | Same-owner private L2 — GRETAP-over-WireGuard tunnels applied from the heartbeat reply |
+| `parahub-bond` | Same-owner private L2 — GRETAP-over-WireGuard tunnels applied from the heartbeat reply, over the house LAN when there is one |
+| `parahub-wired-mesh` | Per-port wired mesh — `status`, `on <port>`, `off [<port>]` |
 | `parahub-speed-control` | Per-client bandwidth shaping on guest network |
 | `parahub-vps-setup` | WireGuard tunnel configuration (called by heartbeat) |
-| `parahub-mullvad` | Optional Mullvad VPN for lower-latency guest exit |
+| `parahub-mullvad` | Optional Mullvad VPN for lower-latency guest exit; revokes every key it stops using, so removed and re-set-up nodes free their slots on the account |
 | `parahub-ygg-acl` | Yggdrasil inbound access control (nftables whitelist) |
 
 ## Peering Agreement

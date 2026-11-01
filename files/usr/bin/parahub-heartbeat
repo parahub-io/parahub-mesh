@@ -25,13 +25,94 @@ HEARTBEAT_KEY=$(grep '^HEARTBEAT_KEY=' /etc/parahub/secrets 2>/dev/null | cut -d
 # Read firmware role
 ROLE=$(cat /etc/parahub/role 2>/dev/null || echo "unknown")
 
-# Read identity from /etc/parahub/keys
-. /etc/parahub/keys 2>/dev/null
+# Read identity from /etc/parahub/keys - as data, never as shell: the file
+# carries the owner-set private SSID and WiFi key verbatim, and sourcing it
+# turned an apostrophe into a dead heartbeat and "word command" into a root
+# command every five minutes. Same loader as uci-defaults § 1 - keep the two
+# identical.
+load_keys() {
+    local line k v
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        k="${line%%=*}"
+        [ "$k" != "$line" ] || continue
+        case "$k" in ''|[0-9]*|*[!A-Z0-9_]*) continue ;; esac
+        case "$k" in PATH|IFS|ENV|HOME|PWD|OLDPWD|PS1|PS2|PS4) continue ;; esac
+        v="${line#*=}"
+        eval "$k=\$v"
+    done < /etc/parahub/keys
+}
+[ -r /etc/parahub/keys ] && load_keys
+
+# Owner-set strings go into the JSON payload below: drop control characters,
+# escape backslash and double quote.
+json_str() {
+    printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
 MAC="${NODE_MAC:-$(cat /sys/class/net/br-private/address 2>/dev/null)}"
-HOSTNAME="$(uci -q get system.@system[0].hostname)"
+HOSTNAME="$(json_str "$(uci -q get system.@system[0].hostname)")"
 YGG_ADDR="${YGGDRASIL_ADDRESS:-unknown}"
-SSID="${PRIVATE_SSID:-unknown}"
+# The private SSID as it is on air right now: live UCI is the source of truth
+# (the wifi-config API and LuCI both write there), keys only catches up on the
+# next OTA and would report a renamed network under its old name until then.
+SSID=$(uci -q get wireless.private_5g.ssid || uci -q get wireless.private_2g.ssid)
+SSID="$(json_str "${SSID:-${PRIVATE_SSID:-unknown}}")"
 UPTIME="$(cut -d. -f1 /proc/uptime)"
+
+# Transit stuck at boot (seen on an AP3000 with four VAPs on its one radio):
+# netifd's batadv proto fails, bat0 is recreated, and transit (bat0.30) stays
+# down with DEVICE_CLAIM_FAILED - no ifup or reload clears it, only a boot
+# does. Without transit a WAN-less node has no default route either, so the
+# outbound ladder below (gated on one) would never reboot it. Exactly this
+# error is rebooted away, at most 3 boots in a row: the count lives on flash
+# to survive the reboots and clears the first time transit is up. The last
+# stuck boot's log stays in /etc/parahub for the root cause.
+CLAIM_STATE=/etc/parahub/transit-claim-reboots
+if [ "$UPTIME" -gt 120 ] && uci -q get network.transit >/dev/null; then
+    TRANSIT_ST=$(ifstatus transit 2>/dev/null)
+    if [ "$(echo "$TRANSIT_ST" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ]; then
+        [ -f "$CLAIM_STATE" ] && rm -f "$CLAIM_STATE"
+    elif echo "$TRANSIT_ST" | jsonfilter -e '@.errors[*].code' 2>/dev/null | grep -qx 'DEVICE_CLAIM_FAILED'; then
+        CLAIM_N=$(( $(cat "$CLAIM_STATE" 2>/dev/null || echo 0) + 1 ))
+        if [ "$CLAIM_N" -le 3 ]; then
+            echo "$CLAIM_N" > "$CLAIM_STATE"
+            # The stuck boots seen so far had a second netifd start ~30 s in
+            # (crash and respawn, or a restart) that found the first one's
+            # bat0 and VLANs still there: its pid/start time and any core
+            # file (/tmp is gone after the reboot) tell which
+            { logread; echo "=== ifstatus transit"; echo "$TRANSIT_ST"; echo "=== links"; ip -d link show
+              echo "=== netifd"; for p in $(pidof netifd); do echo "pid $p start_ticks $(cut -d' ' -f22 /proc/$p/stat)"; done
+              echo "core_pattern $(cat /proc/sys/kernel/core_pattern)"; ls -la /tmp/*core* 2>/dev/null; } 2>&1 | gzip > /etc/parahub/transit-claim.log.gz
+            logger -t parahub-heartbeat "Self-heal: transit stuck in DEVICE_CLAIM_FAILED, rebooting ($CLAIM_N/3)"
+            sync
+            reboot
+            exit 0
+        fi
+    fi
+fi
+
+# The same race can strand a bridge interface instead of transit (F95E
+# 2026-10-27, a power-cycle boot: `private` DEVICE_CLAIM_FAILED, br-private
+# down with no address, clients associated with nothing behind them for 72
+# min while every health check read fine). Unlike transit, a down/up cycle
+# clears it (a bare ifup did once and then did not: F95E 2026-10-28, stuck
+# after a `network reload`, two ifups changed nothing, ifdown+ifup cleared it
+# at once). The bridge is rebuilt (new MAC), the bond tunnels drop out of it
+# and the bond apply at the end of this beat re-enslaves them.
+if [ "$UPTIME" -gt 120 ]; then
+    for BRIF in private iot guest; do
+        uci -q get "network.$BRIF" >/dev/null || continue
+        BR_ST=$(ifstatus "$BRIF" 2>/dev/null)
+        [ "$(echo "$BR_ST" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] && continue
+        if echo "$BR_ST" | jsonfilter -e '@.errors[*].code' 2>/dev/null | grep -qx 'DEVICE_CLAIM_FAILED'; then
+            logger -t parahub-heartbeat "Self-heal: $BRIF stuck in DEVICE_CLAIM_FAILED, ifdown + ifup"
+            ifdown "$BRIF"
+            sleep 2
+            ifup "$BRIF"
+        fi
+    done
+fi
 
 # Get mesh IP (br-private primary address, skip anycast/secondary)
 MESH_IP=$(ip -4 addr show br-private 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
@@ -76,6 +157,19 @@ if [ "${PRIVATE_AP:-1}" = "0" ]; then
     PRIVATE_AP_JSON=false
 else
     PRIVATE_AP_JSON=true
+fi
+
+# IoT network (ph68+, bumblebee): reported only where the firmware carries
+# it, read from live UCI like the private SSID. iot_ap = on air right now.
+IOT_JSON=""
+IOT_SSID_LIVE=$(uci -q get wireless.iot_2g.ssid)
+if [ -n "$IOT_SSID_LIVE" ]; then
+    if [ "$(uci -q get wireless.iot_2g.disabled)" = "1" ]; then
+        IOT_AP_JSON=false
+    else
+        IOT_AP_JSON=true
+    fi
+    IOT_JSON=",\"iot_ssid\":\"$(json_str "$IOT_SSID_LIVE")\",\"iot_ap\":${IOT_AP_JSON}"
 fi
 
 # Detect VPN mode — freshness-based (ph42). A `wg show` handshake line is a
@@ -167,6 +261,50 @@ fi
 # the transit VLAN bat0.30, which is its honest uplink).
 WAN_DEV=$(ip route 2>/dev/null | grep '^default' | head -1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')
 [ -z "$WAN_DEV" ] && WAN_DEV=bat0
+# A WAN lease with nothing behind it is not an uplink (F95E 2026-10-27, fed
+# from an isolated camera switch: a gateway that answered ARP and forwarded
+# nothing counted as an own uplink, which the bond hub election prefers). A
+# physical default route is reported only when gw-check holds a VPN handshake
+# through it (`server`) or a probe past the gateway answers; otherwise the
+# honest uplink is the mesh. The byte counters stay on the physical device.
+UPLINK_DEV="$WAN_DEV"
+# A lease whose DHCP server has left the segment is a zombie (ph76): udhcpc
+# unicasts its renewals to the dead server until T2, the default route via
+# the WAN keeps metric 0 and shadows the mesh fallback (metric 500) for this
+# node's own clients, while guests and transit-sourced traffic ride the
+# fallback (5F6D 2026-10-31, the house re-cabled under a one-hour lease: 30
+# min without IPv4 for every private and IoT client). Two consecutive beats
+# with nothing past the gateway -> release and re-discover the lease (`ifup
+# wan`, after the beat below): a re-cabled house answers the DISCOVER from
+# the new segment, a dead ISP hands the same lease back, so at most one
+# re-discover per 30 min. DHCP WANs only, and only while the default route
+# really is the `wan` interface's own device.
+GW_DEAD_STATE=/tmp/parahub-gw-dead.count
+GW_REDISCOVER_STAMP=/tmp/parahub-gw-rediscover.stamp
+WAN_REDISCOVER=0
+GW_DEAD=0
+case "$WAN_DEV" in
+    bat0|bat0.30|br-private) rm -f "$GW_DEAD_STATE" ;;
+    *)
+        if [ "$(cat /tmp/mesh_gw_state 2>/dev/null)" = "server" ]; then
+            rm -f "$GW_DEAD_STATE"
+        elif ping -c1 -W2 -I "$WAN_DEV" 1.1.1.1 >/dev/null 2>&1 || \
+             ping -c1 -W2 -I "$WAN_DEV" 9.9.9.9 >/dev/null 2>&1; then
+            rm -f "$GW_DEAD_STATE"
+        else
+            logger -t parahub-heartbeat "Uplink $WAN_DEV forwards nothing past its gateway, reporting the mesh as the uplink"
+            UPLINK_DEV=bat0.30
+            GW_DEAD=$(( $(cat "$GW_DEAD_STATE" 2>/dev/null || echo 0) + 1 ))
+            echo "$GW_DEAD" > "$GW_DEAD_STATE"
+            if [ "$GW_DEAD" -ge 2 ] \
+               && [ "$(uci -q get network.wan.proto)" = "dhcp" ] \
+               && [ "$(ifstatus wan 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)" = "$WAN_DEV" ] \
+               && [ $(( $(date +%s) - $(cat "$GW_REDISCOVER_STAMP" 2>/dev/null || echo 0) )) -ge 1800 ]; then
+                WAN_REDISCOVER=1
+            fi
+        fi
+        ;;
+esac
 WAN_RX=$(cat "/sys/class/net/${WAN_DEV}/statistics/rx_bytes" 2>/dev/null || echo 0)
 WAN_TX=$(cat "/sys/class/net/${WAN_DEV}/statistics/tx_bytes" 2>/dev/null || echo 0)
 LOAD_1M=$(cut -d' ' -f1 /proc/loadavg)
@@ -193,9 +331,33 @@ for W in $(iwinfo 2>/dev/null | awk '/ESSID/ {print $1}'); do
     fi
 done
 
-STATS="{\"uplink_dev\":\"${WAN_DEV}\",\"wan_rx\":${WAN_RX},\"wan_tx\":${WAN_TX},\"guest_rx\":${GUEST_RX},\"guest_tx\":${GUEST_TX},\"wifi_clients\":${WIFI_CLIENTS},\"guest_clients\":${GUEST_CLIENTS},\"load_1m\":${LOAD_1M},\"mem_total\":${MEM_TOTAL},\"mem_avail\":${MEM_AVAIL}}"
+# Bond over the wire (ph75, bumblebee): the WAN's address with its prefix and
+# a short hash of the WAN gateway's MAC. The backend pairs two bonded members
+# whose WANs share a private network behind the same gateway and hands each
+# the other's WAN address as the preferred bond endpoint (parahub-bond,
+# lan_ip). Sent only while the WAN holds a lease with a gateway; the hash keeps
+# the gateway's own MAC off the platform.
+WAN_JSON=""
+if [ "$ROLE" != "bee" ]; then
+    WAN_STATUS=$(ifstatus wan 2>/dev/null)
+    WAN_ADDR=$(echo "$WAN_STATUS" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+    WAN_MASK=$(echo "$WAN_STATUS" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)
+    WAN_GW=$(echo "$WAN_STATUS" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -1)
+    WAN_L3=$(echo "$WAN_STATUS" | jsonfilter -e '@.l3_device' 2>/dev/null)
+    if [ -n "$WAN_ADDR" ] && [ -n "$WAN_MASK" ] && [ -n "$WAN_GW" ] && [ -n "$WAN_L3" ]; then
+        gw_mac() { ip neigh show "$WAN_GW" dev "$WAN_L3" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1)}' | head -1; }
+        GW_MAC=$(gw_mac)
+        [ -n "$GW_MAC" ] || { ping -c 1 -W 1 -I "$WAN_L3" "$WAN_GW" >/dev/null 2>&1; GW_MAC=$(gw_mac); }
+        if [ -n "$GW_MAC" ]; then
+            GW_ID=$(printf '%s' "$GW_MAC" | sha256sum | cut -c1-16)
+            WAN_JSON=",\"wan_ipv4\":\"${WAN_ADDR}/${WAN_MASK}\",\"wan_gw_id\":\"${GW_ID}\""
+        fi
+    fi
+fi
 
-PAYLOAD="{\"mac\":\"${MAC}\",\"hostname\":\"${HOSTNAME}\",\"yggdrasil_address\":\"${YGG_ADDR}\",\"firmware_version\":\"${FW_VERSION}\",\"hardware_profile\":\"${HW}\",\"uptime\":${UPTIME},\"private_ssid\":\"${SSID}\",\"firmware_role\":\"${ROLE}\",\"private_ap\":${PRIVATE_AP_JSON},\"mesh_ip\":\"${MESH_IP}\",\"wg_public_key\":\"${WG_PUBKEY}\",\"vpn_mode\":\"${VPN_MODE}\",\"mesh_macs\":[${MESH_MACS}],\"hw_macs\":[${HW_MACS}],\"mesh_originators\":[${MESH_ORIGINATORS}],\"mesh_links\":[${MESH_LINKS}],\"guest_leases\":[${GUEST_LEASES}],\"stats\":${STATS}}"
+STATS="{\"uplink_dev\":\"${UPLINK_DEV}\",\"wan_rx\":${WAN_RX},\"wan_tx\":${WAN_TX},\"guest_rx\":${GUEST_RX},\"guest_tx\":${GUEST_TX},\"wifi_clients\":${WIFI_CLIENTS},\"guest_clients\":${GUEST_CLIENTS},\"load_1m\":${LOAD_1M},\"mem_total\":${MEM_TOTAL},\"mem_avail\":${MEM_AVAIL}}"
+
+PAYLOAD="{\"mac\":\"${MAC}\",\"hostname\":\"${HOSTNAME}\",\"yggdrasil_address\":\"${YGG_ADDR}\",\"firmware_version\":\"${FW_VERSION}\",\"hardware_profile\":\"${HW}\",\"uptime\":${UPTIME},\"private_ssid\":\"${SSID}\",\"firmware_role\":\"${ROLE}\",\"private_ap\":${PRIVATE_AP_JSON}${IOT_JSON}${WAN_JSON},\"mesh_ip\":\"${MESH_IP}\",\"wg_public_key\":\"${WG_PUBKEY}\",\"vpn_mode\":\"${VPN_MODE}\",\"mesh_macs\":[${MESH_MACS}],\"hw_macs\":[${HW_MACS}],\"mesh_originators\":[${MESH_ORIGINATORS}],\"mesh_links\":[${MESH_LINKS}],\"guest_leases\":[${GUEST_LEASES}],\"stats\":${STATS}}"
 
 RESPONSE=""
 
@@ -293,6 +455,22 @@ else
     fi
 fi
 
+# Only a real heartbeat answer may change this node's state. An error body is
+# non-empty too (a 5xx/4xx JSON, a proxy's HTML error page), and every block
+# below reads a missing field as "no": guest DHCP off, bond torn down, the
+# yggdrasil whitelist and the paid set flushed. On 2026-09-22 a backend fault
+# answered five nodes with HTTP 500 in the same second - a body that takes
+# exactly this path. Such a reply keeps the last known state instead.
+# DELIVERED still records that the transport works, so a backend that keeps
+# rejecting beats can never walk the outbound self-heal ladder into a reboot
+# loop.
+DELIVERED=0
+[ -n "$RESPONSE" ] && DELIVERED=1
+if [ "$DELIVERED" = "1" ] && [ "$(echo "$RESPONSE" | jsonfilter -e '$.status' 2>/dev/null)" != "ok" ]; then
+    logger -t parahub-heartbeat "Reply is not a heartbeat answer, keeping current state: $(echo "$RESPONSE" | head -c 80 | tr -cd ' -~')"
+    RESPONSE=""
+fi
+
 # Speed-tier rates (ph44): owner-set budgets from the backend — per-guest free
 # tier (guest_kbps, applied where this node terminates the guest VLAN) and the
 # host budget (host_mbps, the bat0 cap a bee/fallback node lives under, min
@@ -382,6 +560,14 @@ if [ "$ROLE" != "bee" ] && [ -x /usr/bin/parahub-bond ] && [ -n "$RESPONSE" ]; t
     BOND_JSON=$(echo "$RESPONSE" | jsonfilter -e '$.bond' 2>/dev/null)
     if [ -n "$BOND_JSON" ]; then
         /usr/bin/parahub-bond apply "$BOND_JSON"
+    elif [ -z "$MESH_ORIGINATORS" ] && [ "$UPTIME" -lt 300 ] && [ -s /etc/parahub/bond.json ]; then
+        # Boot grace: a beat sent before batman has any neighbour reads as a
+        # one-node island and comes back without a bond. Tearing down the
+        # replayed config then costs the island its L2, DHCP master and MSS
+        # clamp until the next beat (a rebooted hub: 2-4 min, every OTA
+        # night). Keep it while the originator table is still empty early in
+        # uptime; a node that really is alone tears down on a later beat.
+        logger -t parahub-heartbeat "Boot beat without mesh neighbours, keeping the replayed bond"
     else
         /usr/bin/parahub-bond off
     fi
@@ -420,7 +606,7 @@ fi
 # (no-internet operation is a supported mode) has no default anywhere and
 # must not power-cycle itself every 40 minutes.
 OUT_STATE=/tmp/parahub-hb-fail.count
-if [ -z "$RESPONSE" ] && [ "$UPTIME" -gt 600 ] && ip -4 route 2>/dev/null | grep -q '^default'; then
+if [ "$DELIVERED" = "0" ] && [ "$UPTIME" -gt 600 ] && ip -4 route 2>/dev/null | grep -q '^default'; then
     OUT_STREAK=$(( $(cat "$OUT_STATE" 2>/dev/null || echo 0) + 1 ))
     echo "$OUT_STREAK" > "$OUT_STATE"
     logger -t parahub-heartbeat "Beat undelivered (streak $OUT_STREAK)"
@@ -441,7 +627,7 @@ if [ -z "$RESPONSE" ] && [ "$UPTIME" -gt 600 ] && ip -4 route 2>/dev/null | grep
         reboot
     fi
 else
-    [ -n "$RESPONSE" ] && rm -f "$OUT_STATE"
+    [ "$DELIVERED" = "1" ] && rm -f "$OUT_STATE"
 fi
 
 # Yggdrasil inbound self-heal (ph42, all roles). The backend TCP-probes this
@@ -473,4 +659,13 @@ if [ -n "$RESPONSE" ]; then
     else
         rm -f "$HEAL_STATE"
     fi
+fi
+
+# Zombie WAN lease (ph76, see the uplink probe above): act only after the
+# beat went out - the DISCOVER drops the default route for a few seconds.
+if [ "$WAN_REDISCOVER" = "1" ]; then
+    logger -t parahub-heartbeat "Self-heal: $WAN_DEV forwarded nothing past its gateway on $GW_DEAD consecutive beats, re-discovering the WAN lease (ifup wan)"
+    date +%s > "$GW_REDISCOVER_STAMP"
+    rm -f "$GW_DEAD_STATE"
+    ifup wan
 fi

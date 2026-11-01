@@ -1,0 +1,44 @@
+#!/bin/sh
+# Parahub Mesh — keep an IoT appliance on the address it first got.
+#
+# Home Assistant, the owner's scripts and the server's device hops address
+# appliances by IP, and dnsmasq's lease file lives in RAM: after a reboot the
+# same device could come back on another address. Each new lease on the IoT
+# subnet is pinned once into /etc/parahub/iot_hosts (preserved across OTA),
+# which dnsmasq reads as --dhcp-hostsfile.
+#
+# Guards: lease events only, IoT subnet only, one pin per MAC, never a second
+# MAC on a pinned address (dnsmasq would carry two hosts on one address), and
+# a cap below the pool size so stray phones cannot pin the pool full. The
+# file is appended in place: dnsmasq runs jailed with the file bind-mounted,
+# so a rewrite through a new inode would never reach it. The HUP makes
+# dnsmasq hold the address for the device from now on, not only after the
+# next restart.
+
+case "$ACTION" in add|update|old) ;; *) exit 0 ;; esac
+[ -n "$IPADDR" ] && [ -n "$MACADDR" ] || exit 0
+[ "$(cat /etc/parahub/role 2>/dev/null)" = "bee" ] && exit 0
+
+PINS=/etc/parahub/iot_hosts
+MAX_PINS=120
+
+IOT_PREFIX=$(uci -q get network.iot.ipaddr | awk -F. 'NF==4 {print $1"."$2"."$3"."}')
+[ -n "$IOT_PREFIX" ] || exit 0
+case "$IPADDR" in "$IOT_PREFIX"*) ;; *) exit 0 ;; esac
+[ -f "$PINS" ] || exit 0
+
+MAC=$(echo "$MACADDR" | tr 'A-F' 'a-f')
+case "$MAC" in *[!0-9a-f:]*|'') exit 0 ;; esac
+case "$IPADDR" in *[!0-9.]*) exit 0 ;; esac
+
+grep -q "^${MAC}," "$PINS" && exit 0
+grep -q ",${IPADDR}\$" "$PINS" && exit 0
+if [ "$(wc -l < "$PINS")" -ge "$MAX_PINS" ]; then
+    logger -t parahub-iot-pin "Pin list full (${MAX_PINS}), $MAC keeps a dynamic lease"
+    exit 0
+fi
+
+echo "${MAC},${IPADDR}" >> "$PINS"
+logger -t parahub-iot-pin "Pinned $MAC to $IPADDR"
+killall -HUP dnsmasq 2>/dev/null
+exit 0

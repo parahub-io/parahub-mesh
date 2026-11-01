@@ -25,7 +25,6 @@
 # that (gw_mode=server gated on dhcp.guest.ignore != 1). Only touches dnsmasq
 # when the state actually changes.
 
-STATE_FILE=/tmp/parahub_guest_gateway   # tmpfs: reflects runtime, reset each boot
 MODE="$1"
 
 if [ "$MODE" != "on" ] && [ "$MODE" != "off" ]; then
@@ -33,15 +32,15 @@ if [ "$MODE" != "on" ] && [ "$MODE" != "off" ]; then
     exit 1
 fi
 
-CUR=$(cat "$STATE_FILE" 2>/dev/null)
+# The current state is read from uci on every call, never from a cached copy.
+# dhcp.guest.ignore lives on flash: uci-defaults rewrites it only on first
+# boot / OTA, so a node that was elected before a plain reboot comes back
+# still serving guest DHCP. A tmpfs state file that assumed "off" after boot
+# turned the first "off" into a no-op and left such a node a second
+# terminator (and gw_mode=server via parahub-gw-check) for its whole uptime
+# (5F6D, 2026-10-06 power cut).
+if [ "$(uci -q get dhcp.guest.ignore)" = "1" ]; then CUR=off; else CUR=on; fi
 [ "$CUR" = "$MODE" ] && exit 0
-
-# Fresh boot: uci-defaults leaves guest DHCP disabled (ignore=1), so a first
-# "off" needs no dnsmasq churn.
-if [ -z "$CUR" ] && [ "$MODE" = "off" ]; then
-    echo off > "$STATE_FILE"
-    exit 0
-fi
 
 if [ "$MODE" = "on" ]; then
     uci -q delete dhcp.guest.ignore
@@ -54,5 +53,3 @@ else
     /etc/init.d/dnsmasq restart
     logger -t parahub-guest-gw "not elected: guest DHCP OFF (relay only)"
 fi
-
-echo "$MODE" > "$STATE_FILE"

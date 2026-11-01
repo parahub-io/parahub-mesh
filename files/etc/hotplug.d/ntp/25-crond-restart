@@ -1,9 +1,14 @@
 #!/bin/sh
-# Restart crond after NTP time sync to clear "time disparity" freeze.
-# BusyBox crond stops executing jobs when it detects a large time jump
-# (common on devices without RTC that boot with epoch time).
+# Restart crond once after the first NTP sync of a boot: BusyBox crond stops
+# executing jobs when it detects a large time jump (devices without RTC boot
+# at the epoch). Only the first stratum event carries that jump; the later
+# ones (ntpd switching between peers) restarted crond up to 28 times a day,
+# and a restart in the same minute as a scheduled job skips that run.
 
 [ "$ACTION" = "stratum" ] || exit 0
-
-logger -t parahub-ntp "NTP synced (stratum $STRATUM), restarting crond"
+MARK=/var/state/parahub-crond-restarted
+[ -f "$MARK" ] && exit 0
+mkdir -p /var/state
+touch "$MARK"
+logger -t parahub-ntp "NTP synced (stratum $STRATUM), restarting crond once"
 /etc/init.d/cron restart
