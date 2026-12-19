@@ -1,0 +1,17 @@
+#!/bin/sh
+# A hostapd ban lives in the daemon: a radio restart (boot, `wifi up`, the
+# platform's WiFi settings) forgets every one of them, and the next heartbeat
+# that re-arms them can be five minutes away - long enough for a refused
+# station to settle back on this node. Arm the lists shortly after the access
+# point interfaces come back; one pending run at a time.
+[ "$ACTION" = add ] || exit 0
+case "$INTERFACE" in phy*-ap*) ;; *) exit 0 ;; esac
+[ -x /usr/bin/parahub-wifi-block ] || exit 0
+[ -s /etc/parahub/wifi_blocked ] || [ -s /tmp/parahub-wifi-autoban ] || exit 0
+LOCK=/tmp/parahub-wifi-block.arm
+if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null; then
+    exit 0
+fi
+( sleep 15; /usr/bin/parahub-wifi-block arm; logger -t parahub-wifi "Radio came up: refused stations re-armed"; rm -f "$LOCK" ) </dev/null >/dev/null 2>&1 &
+echo $! > "$LOCK"
+exit 0

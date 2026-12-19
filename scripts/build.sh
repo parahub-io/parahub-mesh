@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 OPENWRT_VERSION="${OPENWRT_VERSION:-25.12.6}"
-PARAHUB_BUILD="${PARAHUB_BUILD:-79}"
+PARAHUB_BUILD="${PARAHUB_BUILD:-84}"
 FIRMWARE_VERSION="${OPENWRT_VERSION}-ph${PARAHUB_BUILD}"
 
 # ============================================================================
@@ -230,6 +230,17 @@ download_builder() {
     fi
 }
 
+# The Image Builder up to 25.12.6 takes everything after the first '=' in a
+# package's apk tags as its ABI suffix. Since December 2026 packages in the
+# 25.12 feed carry a second tag, and the rest of the line ends up on the
+# install command as a package of its own ("unable to select packages:
+# openwrt:section"). Parses that one tag, like openwrt 2781973f34 does; a
+# builder that ships the fix no longer has the line.
+patch_builder() {
+    sed -i 's@| grep openwrt:abiversion | awk -F= .*exit}.)$@| tr " " "\\n" | grep "^openwrt:abiversion=" | cut -d= -f2 | head -n1)@' \
+        "$(builder_dir)/Makefile"
+}
+
 build_firmware() {
     local dir
     dir="$(builder_dir)"
@@ -402,4 +413,5 @@ fi
 echo ""
 
 download_builder
+patch_builder
 build_firmware

@@ -114,6 +114,45 @@ if [ "$UPTIME" -gt 120 ]; then
     done
 fi
 
+# A WAN that never started (ph82): netifd can miss the link coming up at boot
+# - the kernel has the port up, netifd keeps `carrier: false`, and `wan` sits
+# down and not even pending. No lease follows, the node runs as WAN-less with
+# bond and uplink over the radio, and every check reads fine because a node
+# on the mesh uplink is a legitimate state (an outdoor AP3000 ran 38 h like
+# that after a power-cut boot, half its frames failing on a -80 dBm link).
+# Neither guard above sees it: nothing is in DEVICE_CLAIM_FAILED and there is
+# no lease to be a zombie. A link bounce makes netifd learn the carrier and
+# start the interface. Two beats in a row, so a WAN that is just coming up is
+# left alone; an interface the owner took down has autostart off and never
+# matches; at most three bounces a boot, in case the bounce is not the cure.
+WAN_STUCK_STATE=/tmp/parahub-wan-stuck.count
+WAN_BOUNCE_STATE=/tmp/parahub-wan-bounces
+WAN_PHYS=$(uci -q get network.wan.device)
+if [ "$UPTIME" -gt 120 ] && [ -n "$WAN_PHYS" ] && [ -e "/sys/class/net/$WAN_PHYS/carrier" ]; then
+    WAN_ST=$(ifstatus wan 2>/dev/null)
+    if [ "$(echo "$WAN_ST" | jsonfilter -e '@.up' 2>/dev/null)" = "false" ] \
+       && [ "$(echo "$WAN_ST" | jsonfilter -e '@.pending' 2>/dev/null)" = "false" ] \
+       && [ "$(echo "$WAN_ST" | jsonfilter -e '@.autostart' 2>/dev/null)" = "true" ] \
+       && [ "$(cat "/sys/class/net/$WAN_PHYS/carrier" 2>/dev/null)" = "1" ]; then
+        WAN_STUCK=$(( $(cat "$WAN_STUCK_STATE" 2>/dev/null || echo 0) + 1 ))
+        echo "$WAN_STUCK" > "$WAN_STUCK_STATE"
+        WAN_BOUNCES=$(cat "$WAN_BOUNCE_STATE" 2>/dev/null || echo 0)
+        if [ "$WAN_STUCK" -ge 2 ] && [ "$WAN_BOUNCES" -lt 3 ]; then
+            logger -t parahub-heartbeat "Self-heal: $WAN_PHYS has link but wan never started (netifd missed the carrier), bouncing the link ($((WAN_BOUNCES + 1))/3)"
+            echo $((WAN_BOUNCES + 1)) > "$WAN_BOUNCE_STATE"
+            rm -f "$WAN_STUCK_STATE"
+            ip link set "$WAN_PHYS" down
+            sleep 2
+            ip link set "$WAN_PHYS" up
+            # DHCP answers within seconds; give the lease time to land so this
+            # very beat already reports the WAN and gets the cable path back
+            sleep 8
+        fi
+    else
+        rm -f "$WAN_STUCK_STATE"
+    fi
+fi
+
 # Get mesh IP (br-private primary address, skip anycast/secondary)
 MESH_IP=$(ip -4 addr show br-private 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
 MESH_IP="${MESH_IP:-unknown}"
@@ -571,6 +610,21 @@ if [ "$ROLE" != "bee" ] && [ -x /usr/bin/parahub-bond ] && [ -n "$RESPONSE" ]; t
     else
         /usr/bin/parahub-bond off
     fi
+fi
+
+# Stations refused on this node (ph82, all roles): the owner's list arrives in
+# the reply and is kept on flash; without a reply the last list is re-armed -
+# a hostapd ban expires by itself within the hour, so every beat renews them.
+# The same run looks for stations that fire authentication requests and never
+# acknowledge a reply (parahub-wifi-block has the why of both).
+if [ -x /usr/bin/parahub-wifi-block ]; then
+    if [ -n "$RESPONSE" ]; then
+        # shellcheck disable=SC2046
+        /usr/bin/parahub-wifi-block sync $(echo "$RESPONSE" | jsonfilter -e '$.wifi_blocked[*]' 2>/dev/null)
+    else
+        /usr/bin/parahub-wifi-block arm
+    fi
+    /usr/bin/parahub-wifi-block autoban
 fi
 
 # Map deep-link identity (ph51, all roles): persist the device ULID and the

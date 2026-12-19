@@ -30,9 +30,11 @@
 # the house LAN the same pair ran at 742 Mbit/s). Only house-LAN addresses
 # appear on that wire: the LAN there forwarded nothing addressed 172.30.x
 # between the two WAN ports. lan_paths verifies the path on every call and
-# falls back to the transit endpoint for LAN_RETRY seconds when it does not
-# answer; WireGuard itself follows whichever address the peer last sent from,
-# so a peer that reaches us over the cable puts the session back on it.
+# falls back to the transit endpoint for LAN_RETRY seconds when the cable
+# fails and the mesh works; a peer dead on both paths is not a cable fault
+# and keeps the cable. WireGuard itself follows whichever address the peer
+# last sent from, so a peer that reaches us over the cable puts the session
+# back on it.
 
 CONF=/etc/parahub/bond.json
 STATE=/tmp/parahub-bond.applied
@@ -40,6 +42,7 @@ ROUTES=/tmp/parahub-bond.routes
 LANPEERS=/tmp/parahub-bond.lanpeers   # "pubkey bond_ip transit_ip lan_ip" per wired peer
 LANRULES=/tmp/parahub-bond.lanrules   # "from to" of the priority-98 rules below
 LANOFF=/tmp/parahub-bond.lanoff       # .<bond_ip>: uptime when the LAN path last failed
+LANWAIT=/tmp/parahub-bond.lanwait     # .<bond_ip>: tunnel dead on both paths, already logged
 LAN_RETRY=1800
 DHCP_MARKER=/etc/parahub/bond_dhcp_suppressed
 WG_KEY=/etc/parahub/wg_vps_private.key
@@ -99,6 +102,16 @@ suppress_dhcp() {
 
 bond_links() {
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^bond_g[ti]' | sed 's/@.*//'
+}
+
+# A bridge port has no addresses of its own: netifd switches IPv6 off on the
+# ports it manages, and these tunnels are not its. With a link-local address on
+# each, yggdrasil announced itself on them, and every node on the bonded LAN
+# kept looking for addresses that sit behind a bridge and cannot answer - two
+# thirds of ~50 lookups a second with eight nodes, repeated by every access
+# point (2026-12-17). Before the link goes up, so the address never exists.
+port_no_ipv6() {
+    echo 1 > "/proc/sys/net/ipv6/conf/$1/disable_ipv6" 2>/dev/null
 }
 
 teardown_links() {
@@ -238,16 +251,53 @@ lan_off() {
     wg set wg_bond peer "$1" endpoint "$3:$WG_PORT" 2>/dev/null
     [ -f "$LANOFF.$2" ] || logger -t parahub-bond "Bond to $2: LAN path $4 unusable ($5), on the mesh via $3 for $((LAN_RETRY / 60)) min"
     uptime_s > "$LANOFF.$2"
+    rm -f "$LANWAIT.$2"
 }
 
-# The tunnel answers: three tries 5 s apart, any reply counts. A single
+# The tunnel is not usable on any path yet: the peer is off or rebooting, or
+# it is up but its config does not list this node yet (a node's first beat
+# after boot carries no mesh neighbours, so the backend leaves it out of the
+# hub's peers for one beat). Nothing to fall back to, and a fallback marker
+# would keep a healthy cable idle for LAN_RETRY once the peer is back
+# (a live island, 2026-11-05: a spoke power-cycled for two minutes stayed on
+# the radio, both ends, for half an hour). Stay on the cable, look again on
+# the next call; logged once per episode.
+# $1 pubkey $2 bond ip $3 lan ip $4 why
+lan_wait() {
+    wg set wg_bond peer "$1" endpoint "$3:$WG_PORT" 2>/dev/null
+    [ -f "$LANWAIT.$2" ] || logger -t parahub-bond "Bond to $2: $4, staying on the LAN path ($3) and checking again on the next beat"
+    : > "$LANWAIT.$2"
+}
+
+# $1 bond ip $2 lan ip
+lan_ok() {
+    rm -f "$LANWAIT.$1"
+    [ -f "$LANOFF.$1" ] || return 0
+    rm -f "$LANOFF.$1"
+    logger -t parahub-bond "Bond to $1 back on the LAN path ($2)"
+}
+
+# $1 pubkey
+peer_ep() {
+    wg show wg_bond endpoints 2>/dev/null | awk -v p="$1" '$1 == p {print $2}'
+}
+
+# The tunnel answers through address $3: three tries 5 s apart. A single
 # 2-ping check hit a 12-second stall shortly after a rebuild and sent a
-# healthy cable path to the mesh for 30 minutes (2026-10-29); a
-# real failure costs ~20 s more before the fallback.
-lan_alive() {
+# healthy cable path to the mesh for 30 minutes (2026-10-29); a real failure
+# costs ~20 s more before the fallback. A try counts only when the session is
+# still on $3 after the reply: WireGuard moves the endpoint to wherever the
+# peer's last packet came from, so packets the peer sends down the other path
+# during the check carry the session there, and the reply then proves that
+# path, not this one (bench 2026-11-05: a cable that dropped the tunnel both
+# ways passed the check over the mesh). Each try re-points the endpoint; once
+# the peer has answered on $3 it sends there too and the session stays.
+# $1 pubkey $2 bond ip $3 address
+tunnel_via() {
     local n=0
     while [ $n -lt 3 ]; do
-        ping -c 2 -W 2 "$1" >/dev/null 2>&1 && return 0
+        wg set wg_bond peer "$1" endpoint "$3:$WG_PORT" 2>/dev/null
+        ping -c 2 -W 2 "$2" >/dev/null 2>&1 && [ "$(peer_ep "$1")" = "$3:$WG_PORT" ] && return 0
         n=$((n + 1))
         [ $n -lt 3 ] && sleep 5
     done
@@ -255,7 +305,9 @@ lan_alive() {
 }
 
 # Put each wired peer on its LAN endpoint and check that the tunnel answers
-# there; fall back to the transit endpoint when it does not.
+# there. Fall back to the transit endpoint only when the mesh can carry what
+# the cable cannot: the peer answers there while its WAN address is silent,
+# or the tunnel answers over the mesh while it is silent on the cable.
 lan_paths() {
     [ -s "$LANPEERS" ] || return 0
     local own pk bip ep lip cur t now
@@ -264,28 +316,33 @@ lan_paths() {
     while read -r pk bip ep lip; do
         [ -n "$lip" ] || continue
         [ -n "$own" ] && lan_rule "$own" "$lip"
-        cur=$(wg show wg_bond endpoints 2>/dev/null | awk -v p="$pk" '$1 == p {print $2}')
-        if [ "$cur" != "$lip:$WG_PORT" ]; then
-            # A recent failure keeps the peer on the mesh - unless the peer
-            # has moved the session onto the cable itself (caught above)
-            if [ -f "$LANOFF.$bip" ]; then
-                t=$(cat "$LANOFF.$bip" 2>/dev/null)
-                [ $((now - ${t:-0})) -lt "$LAN_RETRY" ] && continue
-            fi
-            # Moved only when the peer's WAN address answers at all
-            if ! ping -c 1 -W 1 "$lip" >/dev/null 2>&1; then
-                lan_off "$pk" "$bip" "$ep" "$lip" "its WAN address does not answer"
-                continue
-            fi
-            wg set wg_bond peer "$pk" endpoint "$lip:$WG_PORT"
+        cur=$(peer_ep "$pk")
+        # A recent failure keeps the peer on the mesh - unless the peer has
+        # moved the session onto the cable itself
+        if [ "$cur" != "$lip:$WG_PORT" ] && [ -f "$LANOFF.$bip" ]; then
+            t=$(cat "$LANOFF.$bip" 2>/dev/null)
+            [ $((now - ${t:-0})) -lt "$LAN_RETRY" ] && continue
         fi
-        if lan_alive "$bip"; then
-            if [ -f "$LANOFF.$bip" ]; then
-                rm -f "$LANOFF.$bip"
-                logger -t parahub-bond "Bond to $bip back on the LAN path ($lip)"
+        # Silent on both of its addresses = off or rebooting, not a cable
+        # fault (two 1-s pings, so a peer that stays off for days costs each
+        # beat 2 s instead of the tunnel checks below)
+        if ! ping -c 1 -W 1 "$lip" >/dev/null 2>&1; then
+            if ping -c 1 -W 1 "$ep" >/dev/null 2>&1; then
+                lan_off "$pk" "$bip" "$ep" "$lip" "its WAN address does not answer"
+            else
+                lan_wait "$pk" "$bip" "$lip" "peer silent on the LAN and the mesh"
             fi
-        else
+            continue
+        fi
+        if tunnel_via "$pk" "$bip" "$lip"; then
+            lan_ok "$bip" "$lip"
+            continue
+        fi
+        # Silent through the cable: try the same tunnel over the mesh
+        if tunnel_via "$pk" "$bip" "$ep"; then
             lan_off "$pk" "$bip" "$ep" "$lip" "no answer through the tunnel"
+        else
+            lan_wait "$pk" "$bip" "$lip" "no answer through the tunnel on either path"
         fi
     done < "$LANPEERS"
 }
@@ -358,10 +415,12 @@ if [ "$(cat "$STATE" 2>/dev/null)" != "$HASH" ] || ! ip link show wg_bond >/dev/
             allowed-ips "${BIP}/32" persistent-keepalive 25
         GT="bond_gt$(echo "$BIP" | awk -F. '{print $3"_"$4}')"
         ip link add "$GT" type gretap local "$LOCAL_IP" remote "$BIP" ttl 64 2>/dev/null
+        port_no_ipv6 "$GT"
         ip link set "$GT" mtu 1500 up
         if [ -d /sys/class/net/br-iot ]; then
             GI="bond_gi$(echo "$BIP" | awk -F. '{print $3"_"$4}')"
             ip link add "$GI" type gretap local "$LOCAL_IP" remote "$BIP" key 2 ttl 64 2>/dev/null
+            port_no_ipv6 "$GI"
             ip link set "$GI" mtu 1500 up
         fi
         i=$((i + 1))

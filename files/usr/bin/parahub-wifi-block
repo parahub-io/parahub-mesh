@@ -1,0 +1,122 @@
+#!/bin/sh
+# Stations this node's access points refuse (ph82).
+#
+# Two lists, one mechanism - a hostapd ban on every access point interface of
+# the node: the station gets no probe response and no station entry, so a
+# client that could join here goes to the next node instead.
+#
+#   /etc/parahub/wifi_blocked   the owner's list, one MAC per line, written
+#                               from the heartbeat reply (`sync`) and kept
+#                               across firmware updates. For a client that is
+#                               fine by itself and harmful on this node: one
+#                               flooding CTS-to-self starves the access point
+#                               that serves it and nobody else.
+#   /tmp/parahub-wifi-autoban   "<mac> <epoch>", found by `autoban`: a station
+#                               that fires authentication requests and never
+#                               acknowledges a reply. hostapd answers every
+#                               request, each unanswered reply goes out ~15
+#                               times and is followed by a deauth sent ~15
+#                               times, with three log lines a cycle - one such
+#                               station cost a hub ~1000 frames a minute and
+#                               cut its log to a 13 minute horizon.
+#
+# A hostapd ban lasts ~35 minutes at most (milliseconds times 1000 in a 32-bit
+# value), so nothing here is set once: `arm` runs on every heartbeat and after
+# every radio start, and a ban that stops being re-armed is gone by itself.
+#
+# Usage: parahub-wifi-block arm | sync [<mac>...] | autoban | status
+
+LIST=/etc/parahub/wifi_blocked
+AUTO=/tmp/parahub-wifi-autoban
+BAN_MS=1200000      # 20 min, re-armed every 5
+AUTO_TTL=7200       # an auto-ban is dropped after 2 h and has to earn itself again
+AUTO_MIN=60         # unacknowledged replies within WINDOW that make a station a flooder
+WINDOW=330          # one heartbeat period and a margin
+
+valid_macs() {
+    tr 'A-Z' 'a-z' | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | sort -u
+}
+
+# set_ban <mac> <ms> <deauth>: ms 0 lifts the ban
+set_ban() {
+    local obj
+    for obj in $(ubus list 'hostapd.*' 2>/dev/null); do
+        ubus call "$obj" del_client \
+            "{\"addr\":\"$1\",\"reason\":5,\"deauth\":$3,\"ban_time\":$2}" >/dev/null 2>&1
+    done
+}
+
+auto_macs() {
+    [ -f "$AUTO" ] || return 0
+    local now
+    now=$(date +%s)
+    awk -v now="$now" -v ttl="$AUTO_TTL" 'now - $2 >= 0 && now - $2 < ttl' "$AUTO" > "$AUTO.new" 2>/dev/null
+    mv "$AUTO.new" "$AUTO"
+    awk '{print $1}' "$AUTO"
+}
+
+arm() {
+    local mac
+    { [ -f "$LIST" ] && cat "$LIST"; auto_macs; } | valid_macs | while read -r mac; do
+        set_ban "$mac" "$BAN_MS" true
+    done
+}
+
+sync_list() {
+    local new old mac
+    new=$(printf '%s\n' "$@" | valid_macs)
+    old=""
+    [ -f "$LIST" ] && old=$(valid_macs < "$LIST")
+    if [ "$new" != "$old" ]; then
+        for mac in $old; do
+            printf '%s\n' "$new" | grep -qx "$mac" || set_ban "$mac" 0 false
+        done
+        if [ -n "$new" ]; then
+            printf '%s\n' "$new" > "$LIST"
+        else
+            rm -f "$LIST"
+        fi
+        logger -t parahub-wifi "Block list from the owner: $(printf '%s' "$new" | grep -c .) station(s)"
+    fi
+    arm
+}
+
+autoban() {
+    local now mac n
+    now=$(date +%s)
+    logread -t -e 'did not acknowledge authentication response' 2>/dev/null | awk -v now="$now" -v win="$WINDOW" '
+        { ts = 0; who = ""
+          for (i = 1; i <= NF; i++) {
+              if ($i ~ /^\[[0-9]+\.[0-9]+\]$/) ts = substr($i, 2) + 0
+              if ($i == "STA") who = $(i + 1)
+          }
+          if (who != "" && now - ts >= 0 && now - ts <= win) seen[who]++ }
+        END { for (m in seen) print m, seen[m] }' | while read -r mac n; do
+        [ "$n" -ge "$AUTO_MIN" ] || continue
+        mac=$(printf '%s\n' "$mac" | valid_macs)
+        [ -n "$mac" ] || continue
+        grep -qs "^$mac " "$AUTO" && continue
+        grep -qsx "$mac" "$LIST" && continue
+        # A station that has been a client here is a client having a bad
+        # moment, whatever it sends: roaming phones leave dozens of such lines
+        # an hour. Only one this node has never served is cut off.
+        logread -e "AP-STA-CONNECTED $mac" 2>/dev/null | grep -q . && continue
+        logger -t parahub-wifi "Auto-ban: $mac sent $n authentication requests in $((WINDOW / 60)) min and acknowledged no reply; ignored for $((AUTO_TTL / 3600)) h"
+        echo "$mac $now" >> "$AUTO"
+        set_ban "$mac" "$BAN_MS" true
+    done
+}
+
+case "$1" in
+    arm) arm ;;
+    sync) shift; sync_list "$@" ;;
+    autoban) autoban ;;
+    status)
+        echo "owner list:"; [ -f "$LIST" ] && sed 's/^/  /' "$LIST"
+        echo "auto-banned:"; auto_macs | sed 's/^/  /'
+        for obj in $(ubus list 'hostapd.*' 2>/dev/null); do
+            echo "$obj: $(ubus call "$obj" list_bans 2>/dev/null | tr -d '\n\t ')"
+        done
+        ;;
+    *) echo "Usage: $0 arm | sync [<mac>...] | autoban | status" >&2; exit 1 ;;
+esac

@@ -37,7 +37,7 @@ explicit per-owner tunnel instead (see [Same-owner bonding](#same-owner-bonding)
 - **Private WiFi** (`Parahub`, 5GHz) — WPA3/SAE, password generated per node on a fresh flash (shown and changed in the platform UI), 802.11r/k/v seamless roaming across the owner's nodes
 - **Public WiFi** (`parahub.io/free`, 2.4GHz) — open network, client-isolated, carried mesh-wide on the guest VLAN to the elected gateway
 - **IoT WiFi** (`<private SSID>-IoT`, 2.4GHz, Bumblebee, off by default) — WPA2 on its own subnet for the owner's appliances (relays, weather stations, air conditioners). They get the internet and answer the private LAN, but reach neither it nor the node, guests, the overlay, or any private range on the WAN side. Switched on and renamed from the platform UI
-- **Mesh backhaul** (802.11s on both bands) — SAE-encrypted, batman-adv BATMAN_V routing
+- **Mesh backhaul** (802.11s on both bands) — SAE-encrypted, batman-adv BATMAN_V routing. A peering forms only with a neighbour heard at −90 dBm or better. On 2.4 GHz batman-adv broadcasts at 12 Mbit/s instead of 1 and probes each neighbour every 2 s instead of every 500 ms, so its own traffic leaves the channel to clients; both are settings of the sending node, so nodes with and without them mesh together
 - **Transit plane** (`bat0.30`, flat `172.30.0.0/16`) — node uplink: a node with no internet line of its own routes through one that has. The host part is derived from the node's mesh MAC — no DHCP, no host routes
 - **Yggdrasil overlay** — IPv6 management plane, OTA updates, Parahub services at full speed
 - **Status page** (`http://node.parahub.net`) — read-only live node status for guests and LAN clients (see below)
@@ -154,9 +154,11 @@ Nodes check `manifest.json` nightly, compare SHA256, and auto-sysupgrade. Node i
 
 ### Heartbeat
 
-Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API answers an admitted node with VPN configuration, sharing budgets, the guest-gateway election result, the same-owner bond config, paid client lists, the node's map coordinates, and firmware update info.
+Every 5 minutes, nodes phone home to the Parahub API with status: uptime, clients, batman neighbors and per-link throughput (topology reporting), Yggdrasil address, burned-in hardware MACs (label-based claiming), and — on the elected guest terminator — current guest DHCP leases. The API answers an admitted node with VPN configuration, sharing budgets, the guest-gateway election result, the same-owner bond config, paid client lists, the owner's WiFi block list for the node, the node's map coordinates, and firmware update info.
 
 Beats are also triggered out of band — by a guest DHCP lease and by guest-interface bringup — so a device with a full-speed pass is unshaped within seconds of joining instead of at the next scheduled beat.
+
+The heartbeat also restarts a WAN that never came up at boot (link up, interface neither up nor pending): a link bounce after two beats, at most three per boot.
 
 ### Gateway election
 
@@ -181,13 +183,16 @@ The IoT network rides the same bond in a tunnel of its own, so an appliance on a
 owner's nodes leases from the hub's IoT pool.
 
 When two of the owner's nodes share one house LAN, the bond runs over that cable instead of
-the radio, and falls back to the mesh by itself if the cable path stops answering. Two
-shapes count as one house LAN: both WAN ports behind the same upstream router, or a spoke's
-WAN port on a switch behind the hub's LAN. Heartbeats report the WAN address and a hash of
-the WAN gateway's MAC, and the backend pairs only nodes that match one of the two shapes —
-two houses that both number their LAN 192.168.1.0/24 are not one LAN. A node whose WAN port
-would carry the same MAC as its LAN ports (some models share one MAC across every port) gets
-a distinct WAN MAC, so a spoke behind the hub is never one address in two places.
+the radio, and falls back to the mesh by itself when the mesh carries the tunnel and the
+cable does not. A peer that is simply off or rebooting keeps the cable, so a spoke's reboot
+does not move the pair onto the radio. Two shapes count as one house LAN: both WAN ports
+behind the same upstream router, or a spoke's WAN port on a switch behind the hub's LAN.
+Heartbeats report the WAN address and a hash of the WAN gateway's MAC, and the backend pairs
+only nodes that match one of the two shapes — two houses that both number their LAN
+192.168.1.0/24 are not one LAN. A node whose WAN port would carry the same MAC as its LAN
+ports or one of its radios (some models share one MAC across every port, some give the WAN a
+radio's base address) gets a distinct WAN MAC, so a spoke behind the hub is never one
+address in two places.
 
 ### Wired mesh
 
@@ -215,6 +220,7 @@ Every node serves a read-only status page at `http://node.parahub.net` — exit 
 | `parahub-bond` | Same-owner private L2 — GRETAP-over-WireGuard tunnels applied from the heartbeat reply, over the house LAN when there is one |
 | `parahub-wired-mesh` | Per-port wired mesh — `status`, `on <port>`, `off [<port>]` |
 | `parahub-speed-control` | Per-client bandwidth shaping on guest network |
+| `parahub-wifi-block` | Stations this node's access points refuse — the owner's per-node list from the platform (kept across updates, re-armed after every radio start) and a two-hour ban for a station that floods authentication requests and never acknowledges a reply |
 | `parahub-vps-setup` | WireGuard tunnel configuration (called by heartbeat) |
 | `parahub-mullvad` | Optional Mullvad VPN for lower-latency guest exit; revokes every key it stops using, so removed and re-set-up nodes free their slots on the account |
 | `parahub-ygg-acl` | Yggdrasil inbound access control (nftables whitelist) |

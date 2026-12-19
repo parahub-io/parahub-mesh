@@ -484,9 +484,17 @@ set network.bat0.hop_penalty='15'
 set network.bat0.orig_interval='1000'
 
 # --- bat0 hardif for mesh0 (2.4GHz mesh) ---
+#     elp_interval: batman-adv keeps a link's speed estimate fresh with two
+#     unicast probes per neighbour and interval. At the default 500 ms one
+#     faded link (1 Mbit/s, ~90 % retries, two cabled nodes) took 7-9 % of the
+#     channel for nothing; every 2 s loss, route changes and speed measured
+#     the same. Probing less often, not dropping the link: a weak link can be
+#     the only one a node has, and a peering cut at one end stays up at the
+#     other.
 set network.bat0_hardif_mesh0=interface
 set network.bat0_hardif_mesh0.proto='batadv_hardif'
 set network.bat0_hardif_mesh0.master='bat0'
+set network.bat0_hardif_mesh0.elp_interval='2000'
 
 # --- bat0 hardif for mesh1 (5GHz mesh) ---
 set network.bat0_hardif_mesh1=interface
@@ -586,9 +594,17 @@ set network.bat0.hop_penalty='15'
 set network.bat0.orig_interval='1000'
 
 # --- bat0 hardif for mesh0 (2.4GHz mesh) ---
+#     elp_interval: batman-adv keeps a link's speed estimate fresh with two
+#     unicast probes per neighbour and interval. At the default 500 ms one
+#     faded link (1 Mbit/s, ~90 % retries, two cabled nodes) took 7-9 % of the
+#     channel for nothing; every 2 s loss, route changes and speed measured
+#     the same. Probing less often, not dropping the link: a weak link can be
+#     the only one a node has, and a peering cut at one end stays up at the
+#     other.
 set network.bat0_hardif_mesh0=interface
 set network.bat0_hardif_mesh0.proto='batadv_hardif'
 set network.bat0_hardif_mesh0.master='bat0'
+set network.bat0_hardif_mesh0.elp_interval='2000'
 
 # --- bat0 hardif for mesh1 (5GHz mesh) ---
 set network.bat0_hardif_mesh1=interface
@@ -718,31 +734,50 @@ NET_EOF
     attach_lan_ports
 fi
 
-# --- WAN MAC distinct from the LAN ports'. Some boards give the WAN port the
-#     LAN ports' address (ASUS RT-AX53U: every DSA port inherits the conduit's
-#     MAC, and br-private takes it from its ports). A spoke whose WAN sits on a
-#     switch behind its bond hub is then one MAC in two places for the hub -
-#     the switch port and the bond tunnel that carries br-private - and the
-#     hub, learning it on the tunnel port in turn, sends the bond's own
-#     WireGuard packets for that WAN into the bond itself. Locally administered
-#     06: + the identity's five lower octets (0a: is bat0, 02: the random
-#     identities, 6x: the mac80211-derived radios). uci-defaults run before
-#     netifd, so the kernel addresses read here are still the hardware ones.
+# --- WAN MAC distinct from every address br-private carries. Some boards give
+#     the WAN port an address a private-LAN member also has: the LAN ports'
+#     (ASUS RT-AX53U: every DSA port inherits the conduit's MAC, and
+#     br-private takes it from its ports) or a radio's base address, which the
+#     radio's first access point takes (GL-MT3000: wan = the 5 GHz phy, whose
+#     first AP is the private one). A spoke whose WAN sits on a switch behind
+#     its bond hub is then one MAC in two places for the hub - the switch port
+#     and the bond tunnel that carries br-private - and the hub, learning it on
+#     the tunnel port in turn, sends the bond's own WireGuard packets for that
+#     WAN into the bond itself. A radio twin is enough for that: every frame an
+#     AP sends into its bridge under the BSSID (802.11r key exchange) reaches
+#     the hub through the tunnel, while the WAN's own broadcasts come back
+#     from the hub into br-private ("own address as source" every few
+#     seconds). Locally administered 06: + the identity's five lower octets
+#     (0a: is bat0, 02: the random identities, 6x: the mac80211-derived
+#     radios). uci-defaults run before netifd, so the kernel addresses read
+#     here are still the hardware ones; /sys/class/ieee80211 holds each phy's
+#     base address once its driver is loaded, which is before uci-defaults.
 #     The section is only ever set, never removed: a hand-made one with the
 #     same name is overwritten in place. ---
 WAN_HW_MAC=""
 [ -n "$WAN_DEV" ] && WAN_HW_MAC=$(cat "/sys/class/net/${WAN_DEV}/address" 2>/dev/null)
 if [ -n "$WAN_HW_MAC" ]; then
+    WAN_TWIN=""
     for port in $LAN_PORTS; do
         [ "$port" = "$WAN_DEV" ] && continue
         [ "$(cat "/sys/class/net/${port}/address" 2>/dev/null)" = "$WAN_HW_MAC" ] || continue
+        WAN_TWIN="LAN port ${port}"
+        break
+    done
+    if [ -z "$WAN_TWIN" ]; then
+        for phy in /sys/class/ieee80211/*; do
+            [ "$(cat "${phy}/macaddress" 2>/dev/null)" = "$WAN_HW_MAC" ] || continue
+            WAN_TWIN="radio ${phy##*/}"
+            break
+        done
+    fi
+    if [ -n "$WAN_TWIN" ]; then
         WAN_MAC="06:$(echo "$BASE_MAC" | cut -d: -f2-)"
         uci set network.wan_dev=device
         uci set network.wan_dev.name="$WAN_DEV"
         uci set network.wan_dev.macaddr="$WAN_MAC"
-        logger -t parahub-mesh "WAN ${WAN_DEV} shares the LAN MAC ${WAN_HW_MAC}: set to ${WAN_MAC}"
-        break
-    done
+        logger -t parahub-mesh "WAN ${WAN_DEV} shares the MAC ${WAN_HW_MAC} of ${WAN_TWIN}: set to ${WAN_MAC}"
+    fi
 fi
 
 uci commit network
@@ -853,7 +888,14 @@ fi
 
 # --- 2.4GHz radio: mesh backhaul + parahub.io/free AP ---
 if [ -n "$RADIO_2G" ]; then
-    # Mesh interface on 2.4GHz
+    # Mesh interface on 2.4GHz. mcast_rate: batman-adv broadcasts (every node
+    # repeats every originator's OGM, plus its own discovery packets) go out at
+    # 12 Mbit/s instead of the lowest basic rate. At 1 Mbit/s they filled a
+    # tenth of the channel around the clock on an eight-node island, and every
+    # mesh path with a 2.4 GHz hop ran at 25-325 ms (2026-12-17). It is the
+    # sender's own setting, so nodes with and without it mesh together - unlike
+    # the beacon rate, which follows the mesh basic rates, and mac80211 refuses
+    # a peer whose basic rates differ. 5 GHz starts at 6 Mbit/s as it is.
     uci batch <<-WIFI_2G_MESH
 set wireless.mesh_2g=wifi-iface
 set wireless.mesh_2g.device='${RADIO_2G}'
@@ -863,6 +905,8 @@ set wireless.mesh_2g.mesh_fwding='0'
 set wireless.mesh_2g.encryption='sae'
 set wireless.mesh_2g.key='${MESH_KEY}'
 set wireless.mesh_2g.network='bat0_hardif_mesh0'
+set wireless.mesh_2g.mesh_rssi_threshold='-90'
+set wireless.mesh_2g.mcast_rate='12000'
 WIFI_2G_MESH
 
     # parahub.io/free is OPEN (no encryption) by owner decision (2026-10-31).
@@ -910,6 +954,7 @@ set wireless.mesh_5g.mesh_fwding='0'
 set wireless.mesh_5g.encryption='sae'
 set wireless.mesh_5g.key='${MESH_KEY}'
 set wireless.mesh_5g.network='bat0_hardif_mesh1'
+set wireless.mesh_5g.mesh_rssi_threshold='-90'
 WIFI_5G_MESH
 
     # Private AP on 5GHz (better throughput, 802.11r/k/v for seamless roaming)
@@ -1546,6 +1591,44 @@ MULLVAD_FW
     fi
 fi
 
+# --- LAN DNS hijack (both roles, ph83): a private client with a resolver set
+#     by hand is answered by the node's dnsmasq, whatever address it asked;
+#     DNS over TLS is refused, so a client that tries it first falls back to
+#     plain DNS and is answered the same way.
+#
+#     These two entries used to come from the https-dns-proxy package
+#     (force_dns). Its init script picks the kind of rule by looking, at the
+#     moment the proxy starts, whether something listens on port 53: yes ->
+#     redirect, no -> REJECT. A proxy start that lands inside a dnsmasq
+#     restart (the guest terminator's election at boot, a bond or uplink
+#     change) therefore turned the hijack into a refusal that stayed until the
+#     next proxy restart: every client with a hand-set resolver lost DNS
+#     (the hub after the ph82 update, 2026-12-03). The firmware owns the
+#     rules now and the package's force_dns is off.
+uci batch <<-LAN_DNS_EOF
+add firewall redirect
+set firewall.@redirect[-1].name='LAN DNS hijack'
+set firewall.@redirect[-1].src='lan'
+set firewall.@redirect[-1].src_dport='53'
+set firewall.@redirect[-1].proto='tcp udp'
+set firewall.@redirect[-1].target='DNAT'
+set firewall.@redirect[-1].dest_port='53'
+set firewall.@redirect[-1].family='any'
+set firewall.@redirect[-1].reflection='0'
+
+add firewall rule
+set firewall.@rule[-1].name='LAN DoT reject'
+set firewall.@rule[-1].src='lan'
+set firewall.@rule[-1].dest='*'
+set firewall.@rule[-1].proto='tcp udp'
+set firewall.@rule[-1].dest_port='853'
+set firewall.@rule[-1].target='REJECT'
+LAN_DNS_EOF
+if uci -q get https-dns-proxy.config >/dev/null; then
+    uci set https-dns-proxy.config.force_dns='0'
+    uci commit https-dns-proxy
+fi
+
 uci commit firewall
 
 # ============================================================================
@@ -1755,8 +1838,8 @@ if [ "$ROLE" != "bee" ]; then
     # declaratively and the package's rewrite pass would strip the plain-host
     # 10.99.0.1 primary from it on every start ('-' fails its is_alnum gate,
     # so both the server-injection and the backup/strip pass no-op). The
-    # force_dns hijack keeps working — its ports come from force_dns_port,
-    # not from the dnsmasq pass.
+    # LAN DNS hijack is the firmware's own firewall entry (section 6), the
+    # package's force_dns is off.
     uci set https-dns-proxy.config.dnsmasq_config_update='-'
     uci commit https-dns-proxy
 
@@ -1820,6 +1903,18 @@ set system.@system[0].log_proto='udp'
 set system.@system[0].conloglevel='7'
 set system.@system[0].cronloglevel='9'
 SYS_EOF
+
+# Log ring sized to the node's RAM (ph82). The 128 KiB default holds three to
+# four hours on a quiet node and minutes on a noisy one - a single station
+# hammering authentication requests cut a hub's log to 13 minutes, and the
+# evidence of that afternoon's outage went with it. The ring lives in RAM, so
+# the small boards keep the default.
+MEM_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+LOG_KIB=128
+[ "${MEM_KB:-0}" -ge 200000 ] && LOG_KIB=256
+[ "${MEM_KB:-0}" -ge 400000 ] && LOG_KIB=512
+[ "${MEM_KB:-0}" -ge 900000 ] && LOG_KIB=1024
+uci set system.@system[0].log_size="$LOG_KIB"
 
 # NTP: use the island backend via Yggdrasil as primary server (available even
 # without WAN); public pool as fallback / HTTPS-only islands.
@@ -2078,12 +2173,16 @@ fi
 # /etc/parahub/status_domain (preserved across OTA). The node.parahub.io /
 # node.parahub.net literals clean up pre-island firmware (<= ph52, kept no
 # record) — keep them forever. Deleting the current domain too keeps the
-# add_list idempotent.
+# add_list idempotent. Every address of such a domain goes, not only today's:
+# the guest subnet follows the node's MAC derivation, and an entry left from
+# an earlier address answers first — the name then opens nothing (ph83).
 PREV_STATUS_DOMAIN=$(cat /etc/parahub/status_domain 2>/dev/null)
 for dom in "$PREV_STATUS_DOMAIN" "$STATUS_DOMAIN" node.parahub.io node.parahub.net; do
     [ -n "$dom" ] || continue
-    for ip in "$GUEST_IP" 10.255.255.1 ::; do
-        uci -q del_list dhcp.@dnsmasq[0].address="/${dom}/${ip}"
+    for entry in $(uci -q get dhcp.@dnsmasq[0].address); do
+        case "$entry" in
+            "/${dom}/"*) uci -q del_list dhcp.@dnsmasq[0].address="$entry" ;;
+        esac
     done
     uci -q del_list dhcp.@dnsmasq[0].server="/${dom}/"
 done
@@ -2102,6 +2201,7 @@ chmod +x /usr/bin/parahub-gw-check
 chmod +x /usr/bin/parahub-vps-setup
 chmod +x /usr/bin/parahub-ygg-acl
 chmod +x /usr/bin/parahub-bond
+chmod +x /usr/bin/parahub-wifi-block
 
 # Same-owner bond replay at boot (bumblebee; the script self-gates on role)
 chmod +x /etc/init.d/parahub-bond
